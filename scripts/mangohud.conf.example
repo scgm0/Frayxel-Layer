@@ -1,0 +1,7 @@
+# MangoHud classic 配置示例：新增一行 RAW / TOT（原始应用 FPS / 总呈现 FPS）
+# 安装脚本会把 frayxel_mh_*.sh 放到 ~/.local/bin（或自定义 BINDIR），请按实际路径修改 exec。
+# 导出 FRAYXEL_STATS_FILE 或让 layer 使用默认 /tmp/frayxel_stats.txt。
+custom_text=RAW / TOT
+exec=~/.local/bin/frayxel_mh_raw.sh
+exec=~/.local/bin/frayxel_mh_total.sh
+font_size_secondary=16

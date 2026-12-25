@@ -1,0 +1,237 @@
+# Frayxel-Layer
+
+**Linux Vulkan 隐式层（implicit layer），使用 [Frayxel](https://github.com/shiquc/Frayxel-Frame-Generation) 实时光流进行插帧。**
+
+Frayxel-Layer 拦截应用的 `vkCreateSwapchainKHR` / `vkQueuePresentKHR` 等 WSI 调用，在连续应用帧之间生成中间帧；生成与呈现由独立的异步 Vulkan 队列和 worker / presenter 线程完成，不阻塞应用的图形队列。它面向 Linux 桌面游戏（Wine/Proton + DXVK / vkd3d-proton、原生 Vulkan 应用），对应用透明、无需修改游戏。
+
+> 图层本身是独立开源项目，与 Frayxel 运行时库分开许可（均为 MIT）。上游 Frayxel 负责光流与融合 shader/管线，本层负责交换链钩子、目标 FPS 调度、异步呈现节奏与 MangoHud 集成。
+
+## 功能特性
+
+- **任意倍率 2×～6×**：配合 Frayxel v0.7.3+ 五输出槽（V2 ABI）一次处理多个输出帧。
+- **目标 FPS 相位调度**：`FRAYXEL_FPS` 使用 `fxRecordPhasesVulkan`（Frayxel v0.7.5+ `FXRT_CAP_PHASES`）在非整数倍率下生成任意时刻中间帧；也支持跨对内容时间网格、目标 FPS 成本预算与迟到反馈；无该能力时自动回退旧的整数倍率控制器。
+- **异步队列与线程**：额外 compute 队列、三槽流、worker 录制与 presenter 呈现；支持 `FRAYXEL_ASYNC=0` 同步兼容路径。
+- **动态 FIFO / FIFO_LATEST_READY**：目标 FPS 且整除 `FRAYXEL_DISPLAY_HZ` 时按 deadline 网格呈现，并在 FIFO 与 FIFO_LATEST_READY 间动态切换；非 FIFO / 固定倍率也有对应的 pacing 兜底。
+- **BGRA8 直接输出**：交换链为 BGRA8 时，如 Frayxel 库声明 `FXRT_CAP_BGRA_OUTPUT`，层请求 `FXRT_BGRA_OUTPUT` 直接写入交换链图像，省去每张生成帧的 RGBA8→BGRA8 blit；上游库未包含该扩展时自动回退 RGBA8 + blit。
+- **显存按需分配**：直连输入时不分配 `current[3]`，直出时不分配内部输出图像，内部输出只按 `multiplier-1` 分配。
+- **HDR**：支持 `scRGB` 与 `HDR10 (PQ)` 交换链（需 Frayxel 对应能力位），`FRAYXEL_HDR=auto` 按交换链格式推断。
+- **低延迟调度**：图像预算等待上限（`FRAYXEL_WAIT_BUDGET_MS`）、零生成快路径（`FRAYXEL_FAST_PATH`）、slot/队列压力提前呈现、GPU 成本预算（`FRAYXEL_COST_BUDGET`）。
+- **真正的运行时开关**：即使通过 `VK_INSTANCE_LAYERS` 强制加载，`FRAYXEL_LAYER_ENABLE=0` / `FRAYXEL_DISABLE=1` 也会完全透传；默认 `FRAYXEL_LAYER_ENABLE=1` 时加载即启用。
+- **MangoHud / lsfg-vk 协作协议**：实现 lsfg-vk 的 `LSFGVKCreateQuery` / `LSFGVKPresentQuery` / `LSFGVKPresentInfo` 结构交互，兼容 MangoHud classic，并提供统计脚本显示原始应用 FPS 与总呈现 FPS。
+- **可移植默认路径**：层自动在自身所在目录寻找 `libfx_vk_shim.so` 和 `libfrayxel_vk.so`（同目录或上级目录），也可用 `FRAYXEL_LIB` / `FRAYXEL_SHIM` 显式覆盖。
+
+## 目录结构
+
+```
+Frayxel-Layer/
+├── src/
+│   ├── frayxel_layer.cpp          # Vulkan 隐式层主体（WSI 钩子、调度、presenter）
+│   └── fx_vk_shim.cpp             # 下一层分发表 shim（供 Frayxel 库的全局 vk* 符号使用）
+├── compat/linux_compat.h          # g++ 编译 Frayxel Windows 风格头文件所需兼容定义
+├── manifest/VkLayer_FRAYXEL_frame_generation.json.in  # Vulkan 隐式层 manifest 模板
+├── scripts/frayxel_mh_*.sh        # MangoHud exec= 统计脚本
+├── scripts/mangohud.conf.example  # MangoHud classic 配置片段
+├── Makefile
+├── LICENSE
+└── THIRD_PARTY_NOTICES.md
+```
+
+## 依赖与构建
+
+构建需要：
+
+- Linux，C++17 的 `g++`（或 `clang++`），`make`
+- Vulkan 开发头文件：`vulkan/vulkan.h`、`vulkan/vk_layer.h`（Arch: `vulkan-headers`）
+- Frayxel 源码的头文件（`native/frayxel_rt_vk.h` 等，MIT）
+
+运行时需要：
+
+- 包含 Vulkan 1.1+ 的显卡驱动
+- Frayxel 共享库 `libfrayxel_vk.so`（由 Frayxel 仓库构建）
+
+默认 Frayxel 源码目录为 `../Frayxel-Frame-Generation`，如果目录不同：
+
+```bash
+make FRAYXEL_DIR=/path/to/Frayxel-Frame-Generation
+```
+
+构建产物在 `build/`：`libfrayxel_layer.so` 与 `libfx_vk_shim.so`。
+
+> **Frayxel 版本说明**
+> - 使用上游 Frayxel v0.8.x 头文件可以编译本层并正常运行（默认走 RGBA8 输出 + blit 路径）。
+> - 若需要 BGRA8 直接输出、任意时刻相位等扩展，请使用包含对应能力位的 Frayxel 库；本层在运行时根据 `capabilities` 自动启用，不依赖特定构建选项。仓库内 `../Frayxel-Frame-Generation` 的本地分支目前包含 BGRA8 直出扩展（`FXRT_BGRA_OUTPUT` / `FXRT_CAP_BGRA_OUTPUT`），上游合并前请选择合适分支构建 `libfrayxel_vk.so`。
+
+如需自行构建 Frayxel 运行时库，请参考 Frayxel 仓库的文档/CMake 配置；本层只要求产物是一个可在 Linux dlopen 的 `libfrayxel_vk.so`，导出 `fxGetRealtimeApiVulkan`（以及可选的 `fxRecordPhasesVulkan`）。
+
+## 安装
+
+默认安装前缀 `~/.local`（`LIBDIR=~/.local/lib/frayxel`）：
+
+```bash
+# 只安装层与 shim；libfrayxel_vk.so 可用 FRAYXEL_LIB 指定或自行复制到 LIBDIR
+make install
+
+# 或者安装时一并复制 Frayxel 运行时库到 LIBDIR（推荐，默认路径自动可解析）
+make install FRAYXEL_LIB_SO=/path/to/libfrayxel_vk.so
+
+# 自定义前缀
+make install PREFIX=$HOME/.local
+```
+
+安装会生成：
+
+- `~/.local/lib/frayxel/libfrayxel_layer.so`
+- `~/.local/lib/frayxel/libfx_vk_shim.so`
+- `~/.local/lib/frayxel/libfrayxel_vk.so`（如果提供了 `FRAYXEL_LIB_SO`）
+- `~/.local/share/vulkan/implicit_layer.d/VkLayer_FRAYXEL_frame_generation.json`
+- `~/.local/bin/frayxel_mh_*.sh`
+
+如果自定义 `PREFIX`，Vulkan loader 默认搜索 `$XDG_DATA_HOME/vulkan/implicit_layer.d`（即 `~/.local/share/vulkan/implicit_layer.d`）和系统目录；把 manifest 放到对应目录，或通过 `VK_ADD_LAYER_PATH` / `VK_IMPLICIT_LAYER_PATH` 指定位置。
+
+卸载：
+
+```bash
+make uninstall
+```
+
+## 快速使用
+
+安装后，层为隐式层，通过环境变量启用：
+
+```bash
+# 基础启用（固定 2×）
+FRAYXEL_LAYER_ENABLE=1 vkcube
+
+# 目标 FPS 模式：144Hz 显示器上 4× 上限，目标 144 FPS（按目标周期 deadline 呈现）
+FRAYXEL_LAYER_ENABLE=1 FRAYXEL_FPS=144 FRAYXEL_DISPLAY_HZ=144 FRAYXEL_MULTIPLIER=4 vkcube
+
+# 性能档 + 任意时刻相位（应用帧率低于目标时按相位的调度补到目标）
+FRAYXEL_LAYER_ENABLE=1 FRAYXEL_FPS=120 FRAYXEL_MULTIPLIER=4 FRAYXEL_PERFORMANCE=1 vkcube
+```
+
+在游戏启动命令中（Wine/Proton 示例）：
+
+```bash
+FRAYXEL_LAYER_ENABLE=1 \
+FRAYXEL_FPS=120 FRAYXEL_MULTIPLIER=4 FRAYXEL_PERFORMANCE=1 \
+VK_INSTANCE_LAYERS=VK_LAYER_FRAYXEL_frame_generation \
+DISABLE_LSFGVK=1 \
+gamemoderun prime-run mangohud "$@" -dx12
+```
+
+说明：
+
+- `VK_INSTANCE_LAYERS=VK_LAYER_FRAYXEL_frame_generation` 可与 MangoHud classic 配合并保持 `应用 → MangoHud → Frayxel → 驱动` 的层序；不使用 MangoHud 时也可省略，由隐式层和 `FRAYXEL_LAYER_ENABLE=1` 启用（层序变为 `应用 → Frayxel → 驱动`）。
+- `FRAYXEL_FPS` 模式只是“低于目标时补帧/调整输出到目标”，不会把高于目标的应用帧率限到目标值；它优先使用 `FXRT_CAP_PHASES` 的任意时刻插帧。
+- 目标 FPS 建议选显示器刷新率的整数分频（如 144Hz 用 144/72/48），否则即使生成节奏精确也会因 vblank 不均产生 judder；`FRAYXEL_DISPLAY_HZ=auto` 目前为实验性估计，建议显式指定显示器刷新率。
+- 要固定倍率（非目标 FPS 模式），不要设置 `FRAYXEL_FPS`，仅设置 `FRAYXEL_MULTIPLIER=2..6`。
+
+## 环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `FRAYXEL_LAYER_ENABLE` | 加载即启用 | `1` 启用，`0` 运行时禁用（即使被 `VK_INSTANCE_LAYERS` 强制加载也完全透传）；也是 manifest 的 enable 环境变量 |
+| `FRAYXEL_DISABLE` | — | 非 `0` 值运行时禁用，优先级最高；`0` 不强制启用；也是 manifest 的 disable 环境变量 |
+| `FRAYXEL_ENABLE` | — | 旧别名，`1` 可显式启用 |
+| `FRAYXEL_MULTIPLIER` | `2` | 固定倍率/每对应用帧最大生成帧数，`2`～`6` |
+| `FRAYXEL_MODE` | `standard` | `standard` / `balanced` / `performance`；优先于 `FRAYXEL_PERFORMANCE` |
+| `FRAYXEL_PERFORMANCE` | `0` | `1` 启用性能档（4 候选 + 半分辨率光流，PERFORMANCE shader variant） |
+| `FRAYXEL_BALANCED` | `0` | `1` 启用平衡档（全分辨率光流 + SDR UNORM8 双层亮度） |
+| `FRAYXEL_HALF_FLOW` | — | `1` 强制半分辨率光流；平衡档会忽略它，性能档默认开启 |
+| `FRAYXEL_HDR` | `off` | `off` / `auto` / `scrgb` / `hdr10`（`pq`）；`auto` 按交换链格式推断 |
+| `FRAYXEL_FPS` | 未设（固定倍率） | 目标呈现 FPS，`1`～`1000`；0/未设 = 固定倍率模式 |
+| `FRAYXEL_FPS_MIN_MULT` | `0` | 自适应时每对应用帧最少生成帧数（`0`～`5`） |
+| `FRAYXEL_FPS_MAX_MULT` | `0`（= `multiplier-1`） | 自适应时每对应用帧最多生成帧数（`1`～`5`，受 `multiplier-1` 约束） |
+| `FRAYXEL_FPS_PHASES` | `1` | `0` 禁用任意时刻相位调度，强制旧的整数倍率控制器 |
+| `FRAYXEL_FPS_DEBUG` | `0` | `1` 打印目标 FPS 计划/窗口调试日志（`fpsplan` / `fpswin`） |
+| `FRAYXEL_DISPLAY_HZ` | 未设 | 显示器刷新率 `1`～`1000`；目标 FPS 整除时启用 presenter deadline 网格与动态 FIFO 切换；`auto` 为实验性自动估计 |
+| `FRAYXEL_COST_BUDGET` | `0.85` | GPU 成本预算占应用帧间隔比例（`0`～`1`），`0` 关闭 |
+| `FRAYXEL_STATS_FILE` | `/tmp/frayxel_stats.txt` | 统计文件路径，约每秒原子更新 |
+| `FRAYXEL_ASYNC` | `1` | `0` 关闭异步 presenter 线程，走同步路径 |
+| `FRAYXEL_PACING` | `1` | `0` 关闭 pacing 等待 |
+| `FRAYXEL_FIFO_LATEST_READY` | 自动 | `1` 强制全程 `FIFO_LATEST_READY`；`0` 禁用动态切换；未设时在目标 FPS + 整除刷新率下自动启用 |
+| `FRAYXEL_SYNC_DEADLINE` | `0` | `1` 实验性：同步路径 FIFO 也启用 deadline（默认仅非 FIFO 同步路径启用） |
+| `FRAYXEL_WAIT_BUDGET_MS` | `0.5` | 目标 FPS 模式下等待图像预算的上限（ms，0～50）；超时降低本帧生成数 |
+| `FRAYXEL_FAST_PATH` | `8` | 连续 N 帧无需生成时直接呈现原图并走零生成快路径；`0` 关闭 |
+| `FRAYXEL_SYNC2` | `1` | `0` 关闭 synchronization2 屏障（默认在 Vulkan 1.3 特性可用时开启） |
+| `FRAYXEL_BUDGET_MB` | `0`（自动 `heap budget / 6`） | Frayxel 显存预算 MB；`>0` 使用 `VK_EXT_memory_budget` 限制 |
+| `FRAYXEL_GLOBAL_PRIORITY` | `1` | `0` 关闭异步队列高优先级 `VK_KHR_global_priority` |
+| `FRAYXEL_PRESENT_WAIT` | `1` | `0` 关闭 `present_id2` / `present_wait2` 精确 pacing |
+| `FRAYXEL_SWAPCHAIN_MAINTENANCE` | `1` | `0` 关闭 `swapchain_maintenance1` present fence 跟踪 |
+| `FRAYXEL_MEMORY_PRIORITY` | `1` | `0` 关闭 `VK_EXT_memory_priority` 显存优先级 |
+| `FRAYXEL_DEBUG_FRAME` | `0` | `1` 在每个生成帧顶部画彩条 + 左上角色块（原帧不画），用于确认插帧生效 |
+| `FRAYXEL_LAYER_LOG` | `0` | `1` 输出 `[frayxel-layer]` 调试日志到 stderr |
+| `FRAYXEL_TRACE` | `0` | `1` 输出 `[frayxel-trace]` 每帧 trace 日志 |
+| `FRAYXEL_DIAG` | `0` | `1` 输出有限次 `[frayxel-diag]` 诊断日志（等待/获取/呈现卡点） |
+| `FRAYXEL_LIB` | 自动查找 | `libfrayxel_vk.so` 路径；默认在层所在目录的同目录或上级目录查找 |
+| `FRAYXEL_SHIM` | 自动查找 | `libfx_vk_shim.so` 路径；默认层所在目录的 `libfx_vk_shim.so` |
+
+## MangoHud 集成
+
+### 原始 FPS / 总 FPS 行（classic / exec）
+
+`scripts/` 提供只读取 `FRAYXEL_STATS_FILE` 的 shell 脚本，供 MangoHud `exec=` 使用。安装后可在 `MangoHud.conf` 添加：
+
+```ini
+custom_text=RAW / TOT
+exec=/home/你的用户名/.local/bin/frayxel_mh_raw.sh
+exec=/home/你的用户名/.local/bin/frayxel_mh_total.sh
+font_size_secondary=16
+```
+
+拆成 `custom_text` + 两个 `exec` 可避免长字符串右对齐溢出到相邻列；`font_size_secondary` 设置为与主字号一致。也提供合并为一段的 `frayxel_mh_rawtot.sh`（`x / y`）。
+
+### lsfg-vk / MangoHud Next 协作协议
+
+本层实现 lsfg-vk 层 API 的协作协议：响应 `LSFGVKCreateQuery`，在 present 链中回填 `LSFGVKPresentQuery` 的 `pPresents`，并为生成帧/原帧附加 `LSFGVKPresentInfo::presentIndex`；同时转发应用的 `VkPresentIdKHR` / `VkPresentId2KHR`、present fence、present mode 与 timing 链。使用经典 MangoHud 时建议保留 `VK_INSTANCE_LAYERS=VK_LAYER_FRAYXEL_frame_generation` 以维持 `MangoHud` 在 `Frayxel` 上层。
+
+## 统计文件与诊断
+
+层约每 1 秒将统计原子写入 `FRAYXEL_STATS_FILE`（默认 `/tmp/frayxel_stats.txt`），字段包括：
+
+```
+app_fps=...
+total_fps=...
+multiplier=...
+active=...
+hook_block_ms=...
+latency_ms=...
+queue_depth=...
+queue_depth_max=...
+late_slots=...
+overdue=...
+late_cuts=...
+```
+
+- `app_fps` / `total_fps`：窗口内应用提交速率与总呈现帧率；`multiplier` 为输出/应用比例（取整）。
+- `hook_block_ms`：应用 present hook 内被 drain/acquire 等阻塞的平均耗时；`latency_ms`：job 从入队到原帧呈现的平均延迟。
+- `queue_depth(_max)`、`late_slots`、`overdue`、`late_cuts`：presenter 队列与 deadline 迟到/削减指标。
+
+常用诊断组合：
+
+```bash
+FRAYXEL_LAYER_ENABLE=1 FRAYXEL_LAYER_LOG=1 FRAYXEL_TRACE=1 FRAYXEL_FPS_DEBUG=1 \
+FRAYXEL_STATS_FILE=/tmp/frayxel_stats.txt vkcube
+```
+
+- `FRAYXEL_DEBUG_FRAME=1` 可在生成帧上看到品红/黄/青色条带与左上角标记；原帧无标记，可验证哪些是生成帧。
+- 关闭层对比：`FRAYXEL_LAYER_ENABLE=0`（即使 `VK_INSTANCE_LAYERS` 加载也完全透传）或 `FRAYXEL_DISABLE=1`；也可用 `VK_LOADER_LAYERS_DISABLE=VK_LAYER_FRAYXEL_frame_generation` 让 loader 不加载层面。
+
+## 兼容性与已知限制
+
+- 仅支持 Linux Vulkan（X11 / Wayland 的 WSI 交换链路径）；不适用于 D3D11/D3D12 或 OpenGL 应用。HDR 需要交换链格式与 Frayxel 能力同时支持。
+- 需要应用正确使用 `VkSwapchainKHR`；不兼容显式绕过层函数的自绘 present。
+- 目标 FPS 模式：每对应用帧最多 `FRAYXEL_MULTIPLIER-1` 张生成帧（最多 5），且 swapchain `maxImageCount` 通常被驱动限制（例如 8 张），在极高目标倍率或应用帧率过低时生成数会被预算/图像数量削减并可能产生迟到统计；请按 8 张图像限制合理设置目标（如 30fps→144Hz 建议 `FRAYXEL_FPS=72` 而非 144 或关闭游戏内 30 帧限制）。
+- `FRAYXEL_DISPLAY_HZ=auto` 依赖 present fence 完成间隔估计刷新率，在部分驱动/场景不稳定；生产使用建议显式设置刷新率。
+- 部分 NVIDIA 设备在驱动上不提供 `present_wait2` / `swapchain_maintenance1`，层会自动减少对应功能并保持兼容。
+- 在 Xvfb 上测试时（非真实桌面）如遇 Mesa device select 层崩溃，可设置 `VK_LOADER_LAYERS_DISABLE=VK_LAYER_MESA_device_select`；该项只针对测试环境，不影响真实桌面。
+- 本层与部分其他全局注入层（如多套插帧层同时启用）可能冲突；同一进程建议只启用一种插帧层，并按需设置 `DISABLE_LSFGVK=1` 等变量。
+
+## 许可与致谢
+
+本仓库代码采用 **MIT License**，详见 `LICENSE`。
+
+- [Frayxel](https://github.com/shiquc/Frayxel-Frame-Generation)：实时插帧算法、shader 与 Vulkan 运行时库（MIT）。
+- [lsfg-vk](https://git.lsfg-vk.dev/lsfg-vk/lsfg-vk) 的层协作 API（MIT，Copyright (c) 2026 PancakeTAS）：MangoHud / lsfg-vk 兼容结构定义来源。
+
+详见 `THIRD_PARTY_NOTICES.md`。

@@ -1,0 +1,7 @@
+build/
+*.so
+*.o
+*.d
+*.log
+*.txt
+!scripts/*.txt
