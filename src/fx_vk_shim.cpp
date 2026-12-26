@@ -21,6 +21,8 @@ struct Dispatch {
     PFN_vkGetPhysicalDeviceProperties getProps = nullptr;
     PFN_vkGetPhysicalDeviceFeatures getFeatures = nullptr;
     PFN_vkGetPhysicalDeviceFormatProperties getFormatProps = nullptr;
+    PFN_vkGetPhysicalDeviceFormatProperties2 getFormatProps2 = nullptr;
+    PFN_vkEnumerateDeviceExtensionProperties enumerateDeviceExt = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties getMemProps = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties getQueueProps = nullptr;
     // 设备级
@@ -115,6 +117,8 @@ void fxLayerShimRegister(VkInstance instance, VkPhysicalDevice phys, VkDevice de
     dd->getProps = load<PFN_vkGetPhysicalDeviceProperties>(gip("vkGetPhysicalDeviceProperties"));
     dd->getFeatures = load<PFN_vkGetPhysicalDeviceFeatures>(gip("vkGetPhysicalDeviceFeatures"));
     dd->getFormatProps = load<PFN_vkGetPhysicalDeviceFormatProperties>(gip("vkGetPhysicalDeviceFormatProperties"));
+    dd->getFormatProps2 = load<PFN_vkGetPhysicalDeviceFormatProperties2>(gip("vkGetPhysicalDeviceFormatProperties2"));
+    dd->enumerateDeviceExt = load<PFN_vkEnumerateDeviceExtensionProperties>(gip("vkEnumerateDeviceExtensionProperties"));
     dd->getMemProps = load<PFN_vkGetPhysicalDeviceMemoryProperties>(gip("vkGetPhysicalDeviceMemoryProperties"));
     dd->getQueueProps = load<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(gip("vkGetPhysicalDeviceQueueFamilyProperties"));
     dd->allocateDescriptorSets = load<PFN_vkAllocateDescriptorSets>(gdp("vkAllocateDescriptorSets"));
@@ -214,6 +218,14 @@ void vkGetPhysicalDeviceFeatures(VkPhysicalDevice physicalDevice, VkPhysicalDevi
 void vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice physicalDevice, VkFormat format, VkFormatProperties* pFormatProperties) {
     CHECK_PHYS(physicalDevice, );
     if (dd->getFormatProps) dd->getFormatProps(physicalDevice, format, pFormatProperties);
+}
+void vkGetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkFormat format, VkFormatProperties2* pFormatProperties) {
+    CHECK_PHYS(physicalDevice, );
+    if (dd->getFormatProps2) dd->getFormatProps2(physicalDevice, format, pFormatProperties);
+}
+VkResult vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice, const char* pLayerName, uint32_t* pPropertyCount, VkExtensionProperties* pProperties) {
+    CHECK_PHYS(physicalDevice, VK_ERROR_EXTENSION_NOT_PRESENT);
+    return dd->enumerateDeviceExt ? dd->enumerateDeviceExt(physicalDevice, pLayerName, pPropertyCount, pProperties) : VK_ERROR_EXTENSION_NOT_PRESENT;
 }
 void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties* pMemoryProperties) {
     CHECK_PHYS(physicalDevice, );
