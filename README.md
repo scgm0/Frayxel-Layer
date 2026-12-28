@@ -12,7 +12,7 @@ Frayxel-Layer 拦截应用的 `vkCreateSwapchainKHR` / `vkQueuePresentKHR` 等 W
 - **目标 FPS 相位调度**：`FRAYXEL_FPS` 使用 `fxRecordPhasesVulkan`（Frayxel v0.7.5+ `FXRT_CAP_PHASES`）在非整数倍率下生成任意时刻中间帧；也支持跨对内容时间网格、目标 FPS 成本预算与迟到反馈；无该能力时自动回退旧的整数倍率控制器。
 - **异步队列与线程**：额外 compute 队列、三槽流、worker 录制与 presenter 呈现；支持 `FRAYXEL_ASYNC=0` 同步兼容路径。
 - **动态 FIFO / FIFO_LATEST_READY**：目标 FPS 且整除 `FRAYXEL_DISPLAY_HZ` 时按 deadline 网格呈现，并在 FIFO 与 FIFO_LATEST_READY 间动态切换；非 FIFO / 固定倍率也有对应的 pacing 兜底。
-- **BGRA8 直接输出**：交换链为 BGRA8 时，如 Frayxel 库声明 `FXRT_CAP_BGRA_OUTPUT`，层请求 `FXRT_BGRA_OUTPUT` 直接写入交换链图像，省去每张生成帧的 RGBA8→BGRA8 blit；上游库未包含该扩展时自动回退 RGBA8 + blit。
+- **BGRA8 直接输出**：交换链为 BGRA8 时，如 Frayxel 库声明 `FXRT_CAP_BGRA_OUTPUT`（上游 v0.9.x 已包含），层请求 `FXRT_BGRA_OUTPUT` 直接写入交换链图像，省去每张生成帧的 RGBA8→BGRA8 blit；旧版库没有该能力位时自动回退 RGBA8 + blit。
 - **显存按需分配**：直连输入时不分配 `current[3]`，直出时不分配内部输出图像，内部输出只按 `multiplier-1` 分配。
 - **HDR**：支持 `scRGB` 与 `HDR10 (PQ)` 交换链（需 Frayxel 对应能力位），`FRAYXEL_HDR=auto` 按交换链格式推断。
 - **低延迟调度**：图像预算等待上限（`FRAYXEL_WAIT_BUDGET_MS`）、零生成快路径（`FRAYXEL_FAST_PATH`）、slot/队列压力提前呈现、GPU 成本预算（`FRAYXEL_COST_BUDGET`）。
@@ -49,7 +49,15 @@ Frayxel-Layer/
 - 包含 Vulkan 1.1+ 的显卡驱动
 - Frayxel 共享库 `libfrayxel_vk.so`（由 Frayxel 仓库构建）
 
-默认 Frayxel 源码目录为 `../Frayxel-Frame-Generation`，如果目录不同：
+默认 Frayxel 源码目录为 `../Frayxel-Frame-Generation`。首次从源码构建时，先获取上游 Frayxel 头文件（编译层只需要头文件，运行需要其 `libfrayxel_vk.so`）：
+
+```bash
+git clone https://github.com/shiquc/Frayxel-Frame-Generation.git ../Frayxel-Frame-Generation
+# 按 Frayxel 仓库的文档/CMake 完成 libfrayxel_vk.so 的构建
+make
+```
+
+如果目录不同：
 
 ```bash
 make FRAYXEL_DIR=/path/to/Frayxel-Frame-Generation
@@ -58,8 +66,8 @@ make FRAYXEL_DIR=/path/to/Frayxel-Frame-Generation
 构建产物在 `build/`：`libfrayxel_layer.so` 与 `libfx_vk_shim.so`。
 
 > **Frayxel 版本说明**
-> - 使用上游 Frayxel v0.8.x 头文件可以编译本层并正常运行（默认走 RGBA8 输出 + blit 路径）。
-> - 若需要 BGRA8 直接输出、任意时刻相位等扩展，请使用包含对应能力位的 Frayxel 库；本层在运行时根据 `capabilities` 自动启用，不依赖特定构建选项。仓库内 `../Frayxel-Frame-Generation` 的本地分支目前包含 BGRA8 直出扩展（`FXRT_BGRA_OUTPUT` / `FXRT_CAP_BGRA_OUTPUT`），上游合并前请选择合适分支构建 `libfrayxel_vk.so`。
+> - 已针对当前上游 Frayxel（v0.9.1 / `5845ea0`）编译并通过基础运行验证；上游 Vulkan 实时接口已包含 `FXRT_CAP_PHASES`、`FXRT_CAP_BGRA_OUTPUT`、`FXRT_CAP_CACHED_FLOW` 等能力，本层在运行时按能力位自动启用相位调度和 BGRA8 直出，同时保留对旧版 Frayxel 的兼容回退路径。
+> - 本层的 `libfx_vk_shim.so` 已转发 `vkGetPhysicalDeviceFormatProperties2` 与 `vkEnumerateDeviceExtensionProperties`，兼容上游 v0.8.4+ 通过 layer 查询能力的调用；较早的 Frayxel 版本也可按原有路径编译使用。
 
 如需自行构建 Frayxel 运行时库，请参考 Frayxel 仓库的文档/CMake 配置；本层只要求产物是一个可在 Linux dlopen 的 `libfrayxel_vk.so`，导出 `fxGetRealtimeApiVulkan`（以及可选的 `fxRecordPhasesVulkan`）。
 

@@ -68,7 +68,7 @@
 #include <frayxel_rt_vk.h>
 
 // 兼容尚未包含 BGRA8 直出扩展的 Frayxel 上游头文件（v0.8.3）；
-// 运行时仍需库通过 FXRT_CAP_BGRA_OUTPUT 广告支持后才会启用。
+// 运行时仍需库通过 FXRT_CAP_BGRA_OUTPUT 声明支持后才会启用。
 #ifndef FXRT_BGRA_OUTPUT
 #define FXRT_BGRA_OUTPUT 64u
 #endif
@@ -139,7 +139,7 @@ static bool fxTrace() {
 }
 
 #define FXTRACE(...) do { if (fxTrace()) { static std::atomic<uint64_t> _t{0}; fprintf(stderr, "[frayxel-trace %llu] ", (unsigned long long)++_t); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } } while (0)
-// 异步首帧后卡死诊断（FRAYXEL_DIAG=1 时生效；定位后移除）
+// 可选诊断日志（FRAYXEL_DIAG=1 时生效，有限次数输出）
 static bool fxDiag() { static int v = -1; if (v < 0) { const char* e = getenv("FRAYXEL_DIAG"); v = (e && *e && strcmp(e, "0") != 0) ? 1 : 0; } return v != 0; }
 static std::atomic<uint64_t> g_diagSq{0};
 #define FXDIAG(...) do { if (fxDiag()) { uint64_t _n = g_diagSq.fetch_add(1, std::memory_order_relaxed); if (_n < 64 || (_n % 1024) == 0) { fprintf(stderr, "[frayxel-diag %llu] ", (unsigned long long)_n); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } } } while (0)
@@ -2143,7 +2143,7 @@ static VkResult myCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInf
         bool directInFmt = (f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_R8G8B8A8_UNORM ||
                             f == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
                             f == VK_FORMAT_R16G16B16A16_UNORM || f == VK_FORMAT_R16G16B16A16_SFLOAT);
-        // BGRA8 直写输出需要库支持（v0.7.5+ 本地扩展 FXRT_BGRA_OUTPUT/FXRT_CAP_BGRA_OUTPUT）
+        // BGRA8 直写输出需要库支持（上游能力位 FXRT_CAP_BGRA_OUTPUT / FXRT_BGRA_OUTPUT）
         bool bgraOutCap = false;
         if (f == VK_FORMAT_B8G8R8A8_UNORM && g_fx.api.getCaps) {
             FxRtCaps fc{}; fc.structSize = sizeof(fc);
