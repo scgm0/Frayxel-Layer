@@ -11,8 +11,11 @@ Frayxel-Layer 拦截应用的 `vkCreateSwapchainKHR` / `vkQueuePresentKHR` 等 W
 - **任意倍率 2×～6×**：配合 Frayxel v0.7.3+ 五输出槽（V2 ABI）一次处理多个输出帧。
 - **目标 FPS 相位调度**：`FRAYXEL_FPS` 使用 `fxRecordPhasesVulkan`（Frayxel v0.7.5+ `FXRT_CAP_PHASES`）在非整数倍率下生成任意时刻中间帧；也支持跨对内容时间网格、目标 FPS 成本预算与迟到反馈；无该能力时自动回退旧的整数倍率控制器。
 - **异步队列与线程**：额外 compute 队列、三槽流、worker 录制与 presenter 呈现；支持 `FRAYXEL_ASYNC=0` 同步兼容路径。
-- **动态 FIFO / FIFO_LATEST_READY**：目标 FPS 且整除 `FRAYXEL_DISPLAY_HZ` 时按 deadline 网格呈现，并在 FIFO 与 FIFO_LATEST_READY 间动态切换；非 FIFO / 固定倍率也有对应的 pacing 兜底。
-- **BGRA8 直接输出**：交换链为 BGRA8 时，如 Frayxel 库声明 `FXRT_CAP_BGRA_OUTPUT`（上游 v0.9.x 已包含），层请求 `FXRT_BGRA_OUTPUT` 直接写入交换链图像，省去每张生成帧的 RGBA8→BGRA8 blit；旧版库没有该能力位时自动回退 RGBA8 + blit。
+- **动态 FIFO / FIFO_LATEST_READY / 自动 MAILBOX**：目标 FPS 且整除 `FRAYXEL_DISPLAY_HZ` 时按 deadline 网格呈现，并在 FIFO 与 FIFO_LATEST_READY 间动态切换；默认 `FRAYXEL_PRESENT_MODE=auto` 在应用选择 FIFO/FIFO_RELAXED 且 surface 支持 MAILBOX 时自动改用 MAILBOX，避免补帧翻倍 present 在 FIFO 下挤掉真实帧（应用使用显式 present-mode 列表时保持不动）；也可用 `keep`/`mailbox`/`latest` 固定策略。非 FIFO / 固定倍率也有对应的 pacing 兜底。
+- **present 链安全透传与回退**：识别并转发 `VkPresentIdKHR` / `VkPresentId2KHR` / present fence / present mode / present timing / LSFGVK 查询等结构；遇到未知 `sType` 会停止异步路径并以同步内联 present 保留应用原始链，避免丢失扩展数据或使用调用期悬空指针；同步与异步路径共用公平 WSI 锁与分片等待。
+- **交换链图像与 Gamescope 兼容**：默认额外申请 2 张交换链图像（可用 `FRAYXEL_EXTRA_IMAGES` 0..8 调整，总图像数上限 8）；`FRAYXEL_GAMESCOPE=1` 时默认 5 张，若层加载在 gamescope 进程本身则被动透传，让内部游戏进程使用。
+- **BGRA8 直接输出**：交换链为 BGRA8 时，如 Frayxel 库声明 `FXRT_CAP_BGRA_OUTPUT`（上游 v0.9.x 已包含），层请求 `FXRT_BGRA_OUTPUT` 写入图像，省去每张生成帧的 RGBA8→BGRA8 blit；旧版库没有该能力位时自动回退 RGBA8 + blit。
+- **保守默认的直出/直入**：`FRAYXEL_DIRECT_INGEST=1` 默认把交换链图像直接作为 Frayxel 输入（省掉 current 拷贝）；`FRAYXEL_DIRECT_OUTPUT=0` 默认关闭直写交换链，生成帧先写内部图像再 blit，避免驱动因交换链带 STORAGE usage 而降低游戏自身渲染性能；需要最低延迟时可显式设 `FRAYXEL_DIRECT_OUTPUT=1`（或 `auto` 按格式/usage 自动启用）。
 - **显存按需分配**：直连输入时不分配 `current[3]`，直出时不分配内部输出图像，内部输出只按 `multiplier-1` 分配。
 - **HDR**：支持 `scRGB` 与 `HDR10 (PQ)` 交换链（需 Frayxel 对应能力位），`FRAYXEL_HDR=auto` 按交换链格式推断。
 - **低延迟调度**：图像预算等待上限（`FRAYXEL_WAIT_BUDGET_MS`）、零生成快路径（`FRAYXEL_FAST_PATH`）、slot/队列压力提前呈现、GPU 成本预算（`FRAYXEL_COST_BUDGET`）。
@@ -157,7 +160,12 @@ gamemoderun prime-run mangohud "$@" -dx12
 | `FRAYXEL_STATS_FILE` | `/tmp/frayxel_stats.txt` | 统计文件路径，约每秒原子更新 |
 | `FRAYXEL_ASYNC` | `1` | `0` 关闭异步 presenter 线程，走同步路径 |
 | `FRAYXEL_PACING` | `1` | `0` 关闭 pacing 等待 |
-| `FRAYXEL_FIFO_LATEST_READY` | 自动 | `1` 强制全程 `FIFO_LATEST_READY`；`0` 禁用动态切换；未设时在目标 FPS + 整除刷新率下自动启用 |
+| `FRAYXEL_PRESENT_MODE` | `auto` | `auto`：FIFO/FIFO_RELAXED 在 surface 支持 MAILBOX 时改写为 MAILBOX，并在支持 `FIFO_LATEST_READY` 时按目标 FPS/刷新率动态切换；`keep` 保持应用模式；`mailbox` 强制 mailbox；`latest`/`latest_ready` 强制 `FIFO_LATEST_READY` |
+| `FRAYXEL_FIFO_LATEST_READY` | 自动 | 兼容旧变量：未显式设 `FRAYXEL_PRESENT_MODE` 时，`1` 等价 `latest`、`0` 等价 `keep`；`auto` 模式下控制是否启用动态切换 |
+| `FRAYXEL_DIRECT_INGEST` | `1` | `1`/`0`/`auto`；交换链图像可直接作输入时跳过 `current` 拷贝（`auto` 当前按启用处理，`0` 强制内部 current） |
+| `FRAYXEL_DIRECT_OUTPUT` | `0` | `0`/`1`/`auto`；直写交换链图像省一次 blit，默认关闭以避免 STORAGE usage 影响游戏自身渲染性能；需驱动格式/usage 支持 |
+| `FRAYXEL_EXTRA_IMAGES` | `2` | 额外交换链图像数 `0`～`8`；总图像数受上限 8 限制；目标 FPS 下提高可减少图像不足导致的生成削减 |
+| `FRAYXEL_GAMESCOPE` | `0` | `1` 启用 Gamescope 兼容：额外图像默认 5（未被 `FRAYXEL_EXTRA_IMAGES` 覆盖时），层加载在 `gamescope` 进程本身时被动透传 |
 | `FRAYXEL_SYNC_DEADLINE` | `0` | `1` 实验性：同步路径 FIFO 也启用 deadline（默认仅非 FIFO 同步路径启用） |
 | `FRAYXEL_WAIT_BUDGET_MS` | `0.5` | 目标 FPS 模式下等待图像预算的上限（ms，0～50）；超时降低本帧生成数 |
 | `FRAYXEL_FAST_PATH` | `8` | 连续 N 帧无需生成时直接呈现原图并走零生成快路径；`0` 关闭 |
@@ -231,7 +239,9 @@ FRAYXEL_STATS_FILE=/tmp/frayxel_stats.txt vkcube
 - 需要应用正确使用 `VkSwapchainKHR`；不兼容显式绕过层函数的自绘 present。
 - 目标 FPS 模式：每对应用帧最多 `FRAYXEL_MULTIPLIER-1` 张生成帧（最多 5），且 swapchain `maxImageCount` 通常被驱动限制（例如 8 张），在极高目标倍率或应用帧率过低时生成数会被预算/图像数量削减并可能产生迟到统计；请按 8 张图像限制合理设置目标（如 30fps→144Hz 建议 `FRAYXEL_FPS=72` 而非 144 或关闭游戏内 30 帧限制）。
 - `FRAYXEL_DISPLAY_HZ=auto` 依赖 present fence 完成间隔估计刷新率，在部分驱动/场景不稳定；生产使用建议显式设置刷新率。
-- 部分 NVIDIA 设备在驱动上不提供 `present_wait2` / `swapchain_maintenance1`，层会自动减少对应功能并保持兼容。
+- 部分 NVIDIA 设备在驱动上不提供 `present_wait2` / `swapchain_maintenance1`，层会自动减少对应功能并保持兼容；不支持 `FIFO_LATEST_READY` 的 surface 上 `latest` 策略会回退保持应用 present mode。
+- 默认关闭 `FRAYXEL_DIRECT_OUTPUT` 是性能保守选择（直写省一次 blit，但交换链 STORAGE usage 可能影响驱动压缩/游戏渲染）；如确认驱动/游戏无性能反效果可设 `FRAYXEL_DIRECT_OUTPUT=1` 或 `auto`。
+- `FRAYXEL_EXTRA_IMAGES` 实际总图像数最多 8（受 `minImageCount` 赋值上限限制）；高倍率目标 FPS 若仍出现图像不足削减，可优先增加 `FRAYXEL_EXTRA_IMAGES`（0→2→5）而不是超过 8。
 - 在 Xvfb 上测试时（非真实桌面）如遇 Mesa device select 层崩溃，可设置 `VK_LOADER_LAYERS_DISABLE=VK_LAYER_MESA_device_select`；该项只针对测试环境，不影响真实桌面。
 - 本层与部分其他全局注入层（如多套插帧层同时启用）可能冲突；同一进程建议只启用一种插帧层，并按需设置 `DISABLE_LSFGVK=1` 等变量。
 

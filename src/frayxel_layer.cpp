@@ -23,7 +23,15 @@
 //   FRAYXEL_STATS_FILE=...         （统计文件路径，默认 /tmp/frayxel_stats.txt）
 //   FRAYXEL_HDR=off|auto|scrgb|hdr10（HDR 编码；off 默认，auto 按交换链格式推断：RGBA16F→scRGB、RGB10→HDR10 PQ）
 //   FRAYXEL_SYNC2=0                （关闭 synchronization2 屏障）
-//   FRAYXEL_FIFO_LATEST_READY=1|0  （目标 FPS 模式下自动在 FIFO 与 FIFO_LATEST_READY 间动态切换；=1 强制全程 LATEST_READY，=0 禁用自动切换）
+//   FRAYXEL_PRESENT_MODE=auto|keep|mailbox|latest|latest_ready
+//                                  （present 模式策略，默认 auto：FIFO 且 surface 支持 MAILBOX 时自动用 MAILBOX 避免补帧在 FIFO 丢真实帧；
+//                                   支持 FIFO_LATEST_READY 时按目标 FPS/刷新率动态切换；mailbox 强制、keep 保持应用模式、latest 强制 LATEST_READY）
+//   FRAYXEL_FIFO_LATEST_READY=1|0  （兼容旧变量：未显式设置 PRESENT_MODE 时 =1 等价 latest，=0 等价 keep；否则在 auto 下控制动态切换）
+//   FRAYXEL_DIRECT_INGEST=1|0|auto （默认 1：交换链图像可直接作 Frayxel 输入时跳过 current 拷贝；0=总是走内部 current）
+//   FRAYXEL_DIRECT_OUTPUT=1|0|auto （默认 0：保守关闭，生成帧写入内部输出并 blit；=1/auto 且格式/usage 支持时直接写入交换链省 blit，但 STORAGE usage 可能降低游戏自身渲染性能）
+//   FRAYXEL_EXTRA_IMAGES=N         （额外交换链图像 0..8，默认 2；总图像数不超过 8，避免超过部分游戏/驱动的图像数上限）
+//   FRAYXEL_GAMESCOPE=1            （兼容 Gamescope：额外图像默认 5；当层被加载在 gamescope 进程本身时自动被动透传，内部游戏进程仍可使用）
+//   FRAYXEL_MULTIPLIER...
 //   FRAYXEL_BUDGET_MB=N            （Frayxel 显存预算 MB；0=自动 heap budget/6）
 //   FRAYXEL_GLOBAL_PRIORITY=0      （关闭异步队列高优先级 VK_KHR_global_priority）
 //   FRAYXEL_PRESENT_WAIT=0         （关闭 present_id2/present_wait2 精确 pacing）
@@ -144,11 +152,47 @@ static bool fxDiag() { static int v = -1; if (v < 0) { const char* e = getenv("F
 static std::atomic<uint64_t> g_diagSq{0};
 #define FXDIAG(...) do { if (fxDiag()) { uint64_t _n = g_diagSq.fetch_add(1, std::memory_order_relaxed); if (_n < 64 || (_n % 1024) == 0) { fprintf(stderr, "[frayxel-diag %llu] ", (unsigned long long)_n); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } } } while (0)
 
+enum FxPresentModePolicy {
+    FX_PM_KEEP = 0,     // 保留应用的 present mode
+    FX_PM_AUTO = 1,     // FIFO -> FIFO_LATEST_READY（目标模式适用时）或 MAILBOX（surface 支持时）
+    FX_PM_MAILBOX = 2,  // 尽量把 FIFO/FIFO_RELAXED 改为 MAILBOX
+    FX_PM_LATEST = 3,   // 尽量使用 FIFO_LATEST_READY
+};
+
+// 0=off, 1=on, 2=auto；非法/未设置返回 def。
+static int fxEnvTriState(const char* name, int def) {
+    const char* e = getenv(name);
+    if (!e || !*e) return def;
+    if (!strcmp(e, "1") || !strcmp(e, "on") || !strcmp(e, "true")) return 1;
+    if (!strcmp(e, "0") || !strcmp(e, "off") || !strcmp(e, "false")) return 0;
+    if (!strcmp(e, "auto")) return 2;
+    return def;
+}
+
+// 仅当当前进程本身就是 gamescope 时可执行 AFMF 式“外层透传、内层游戏补帧”策略。
+static bool fxProcessIsGamescope() {
+    char exe[4096];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n <= 0) return false;
+    exe[n] = '\0';
+    const char* slash = strrchr(exe, '/');
+    const char* base = slash ? slash + 1 : exe;
+    return strcmp(base, "gamescope") == 0;
+}
+
 struct FxLayerConfig {
     int multiplier = 2;
     bool performance = false;
     bool balanced = false;
     bool halfFlow = false;
+    int directIngest = 1;     // FRAYXEL_DIRECT_INGEST：0 关闭 / 1 开启（默认）/ 2 auto；交换链图像 SAMPLED 直读输入
+    int directOutput = 0;     // FRAYXEL_DIRECT_OUTPUT：0 关闭（默认，避免 STORAGE 影响游戏渲染）/ 1 开启 / 2 auto
+    int extraImages = 2;      // FRAYXEL_EXTRA_IMAGES：在 multiplier-1 之外的额外交换链图像数（0..8，默认 2；gamescope 默认 5）
+    bool extraImagesSet = false;
+    bool gamescope = false;   // FRAYXEL_GAMESCOPE=1：gamescope 进程透传，游戏进程默认多留 5 张图
+    bool gamescopePassive = false; // 当前进程是 gamescope 且启用 FRAYXEL_GAMESCOPE
+    int presentModePolicy = FX_PM_AUTO; // FRAYXEL_PRESENT_MODE：keep / auto / mailbox / latest
+    bool presentModePolicySet = false;
     bool debugFrame = false;
     bool enabled = false;
     int fpsTarget = 0;        // FRAYXEL_FPS：目标呈现 FPS（0=关闭，按固定倍率）
@@ -225,6 +269,29 @@ struct FxLayerConfig {
             else c.color = 0;
         }
         if (const char* e = getenv("FRAYXEL_LIB")) if (*e) c.libPath = e;
+        c.directIngest = fxEnvTriState("FRAYXEL_DIRECT_INGEST", 1);
+        c.directOutput = fxEnvTriState("FRAYXEL_DIRECT_OUTPUT", 0);
+        if (const char* e = getenv("FRAYXEL_EXTRA_IMAGES")) {
+            int v = atoi(e);
+            if (v >= 0 && v <= 8) { c.extraImages = v; c.extraImagesSet = true; }
+        }
+        if (const char* e = getenv("FRAYXEL_GAMESCOPE")) {
+            c.gamescope = e && *e && strcmp(e, "0") != 0 && strcmp(e, "false") != 0 && strcmp(e, "off") != 0;
+        }
+        if (const char* e = getenv("FRAYXEL_PRESENT_MODE")) {
+            c.presentModePolicySet = true;
+            if (!strcmp(e, "keep")) c.presentModePolicy = FX_PM_KEEP;
+            else if (!strcmp(e, "mailbox")) c.presentModePolicy = FX_PM_MAILBOX;
+            else if (!strcmp(e, "latest") || !strcmp(e, "latest_ready")) c.presentModePolicy = FX_PM_LATEST;
+            else c.presentModePolicy = FX_PM_AUTO;
+        }
+        if (!c.presentModePolicySet && c.fifoLatestSet) {
+            c.presentModePolicy = c.fifoLatest ? FX_PM_LATEST : FX_PM_KEEP;
+        }
+        if (c.gamescope) {
+            if (!c.extraImagesSet) c.extraImages = 5;
+            if (fxProcessIsGamescope()) { c.gamescopePassive = true; c.enabled = false; }
+        }
         // 真正的运行时开关（即使被 VK_INSTANCE_LAYERS 强制加载也生效）：
         // 默认加载即启用（保留显式 VK_INSTANCE_LAYERS 且未设置 ENABLE 时可用）；
         // FRAYXEL_LAYER_ENABLE=0 或 FRAYXEL_DISABLE=1/任意非 0 值关闭（禁用优先级最高）；
@@ -233,6 +300,7 @@ struct FxLayerConfig {
         if (const char* e = getenv("FRAYXEL_LAYER_ENABLE")) c.enabled = e && *e && strcmp(e, "0") != 0;
         if (const char* e = getenv("FRAYXEL_ENABLE")) if (e && *e && strcmp(e, "0") != 0) c.enabled = true;
         if (const char* e = getenv("FRAYXEL_DISABLE")) if (e && *e && strcmp(e, "0") != 0) c.enabled = false;
+        if (c.gamescopePassive) c.enabled = false; // gamescope 自身进程完全透传，内层游戏才补帧
         return c;
     }
 };
@@ -241,6 +309,8 @@ struct FxLayerConfig {
 // FIFO / FIFO_LATEST_READY；仅在 deadline 节奏激活的作业用 FIFO_LATEST_READY（绕过 FIFO 半刷新排队），
 // 未启用 deadline 的作业仍用 FIFO 让驱动限速。显式 FRAYXEL_FIFO_LATEST_READY=1 强制全程转换，=0 关闭。
 static bool fxFifoLatestWanted(const FxLayerConfig& c) {
+    if (c.presentModePolicy == FX_PM_KEEP || c.presentModePolicy == FX_PM_MAILBOX) return false;
+    if (c.presentModePolicy == FX_PM_LATEST) return true;
     if (c.fifoLatestSet) return c.fifoLatest;
     return c.fpsTarget > 0 && ((c.displayHz > 0 && c.displayHz % c.fpsTarget == 0) || c.displayHzAuto);
 }
@@ -415,6 +485,7 @@ struct FxSwapchain {
     VkPresentModeKHR usedPresentMode = VK_PRESENT_MODE_FIFO_KHR;
     bool fifoLatestReady = false;
     bool fifoLatestDynamic = false; // 运行时可在 FIFO 与 FIFO_LATEST_READY 间切换（deadline 作业用最新帧）
+    bool fifoToMailbox = false;     // 应用请求 FIFO/FIFO_RELAXED，层改写为 MAILBOX（避免翻倍 present 在 FIFO 丢真实帧）
     bool presentWaitActive = false;   // present_id2/present_wait2 精确 pacing 可用
     bool swapchainMaintActive = false; // 每图 present fence 可用
     uint64_t presentIdSeq = 0;        // 递增 present id
@@ -473,8 +544,7 @@ struct FxSwapchain {
         bool resetBefore = false;          // 零生成快路径恢复后首帧：以 FXRT_RESET_BEFORE 重建 Frayxel 历史
         int reservedCost = 0;              // hook 预定的图像预算（genCount+1）；worker 降级时同步调整
         double intervalSnapNs = 0.0;       // 入队时的应用帧间隔 EMA 快照（presenter 对齐网格用）
-        double acqBudgetNs = 6'000'000.0;  // worker 获取生成帧图像的轮询预算（ns）
-        int acquiredGen = 0;               // hook 快速尝试已 acquire 的生成帧数量（worker 从该索引继续）
+        double acqBudgetNs = 6'000'000.0;  // worker 获取生成帧图像的时间预算（ns；按 1ms 片等待驱动释放图像）
     };
     std::mutex workLock;              // 保护 workQ/slotPending
     std::condition_variable workCond;
@@ -2116,6 +2186,19 @@ static void myDestroyDevice(VkDevice device, const VkAllocationCallbacks* alloc)
     delete d;
 }
 
+static bool fxSurfaceOffersPresentMode(const FxDevice* d, VkSurfaceKHR surface, VkPresentModeKHR want) {
+    if (!d || !d->instance || !d->gipa) return false;
+    auto gpModes = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>(
+        d->gipa(d->instance, "vkGetPhysicalDeviceSurfacePresentModesKHR"));
+    if (!gpModes) return false;
+    uint32_t mc = 0;
+    if (gpModes(d->phys, surface, &mc, nullptr) != VK_SUCCESS || mc == 0) return false;
+    std::vector<VkPresentModeKHR> modes(mc);
+    if (gpModes(d->phys, surface, &mc, modes.data()) != VK_SUCCESS) return false;
+    for (auto m : modes) if (m == want) return true;
+    return false;
+}
+
 static VkResult myCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* origInfo, const VkAllocationCallbacks* alloc, VkSwapchainKHR* scOut) {
     FxDevice* d = nullptr;
     {
@@ -2135,14 +2218,17 @@ static VkResult myCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInf
             d->gipa(d->instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
         if (gpd) haveCaps = (gpd(d->phys, info.surface, &caps) == VK_SUCCESS);
     }
-    // 增加 TRANSFER_SRC/DST；若格式可直接作为 Frayxel 输入/输出（RGBA8/BGRA8(需库支持)/RGB10/RGBA16/16F），再请求 SAMPLED+STORAGE 省掉输入/输出全屏拷贝
+    // 增加 TRANSFER_SRC/DST；SAMPLED 直读输入与 STORAGE 直写输出分开按需请求。
+    // 参考 afmf-linux：STORAGE usage 可能影响游戏自身渲染（驱动放弃压缩），direct output 默认关闭；
+    // direct ingest 默认开启，但也可用 FRAYXEL_DIRECT_INGEST=0 关闭。
     info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    bool directInUsable = false;
     bool directOutUsable = false;
     {
         VkFormat f = info.imageFormat;
-        bool directInFmt = (f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_R8G8B8A8_UNORM ||
-                            f == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
-                            f == VK_FORMAT_R16G16B16A16_UNORM || f == VK_FORMAT_R16G16B16A16_SFLOAT);
+        const bool directFmt = (f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_R8G8B8A8_UNORM ||
+                                f == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+                                f == VK_FORMAT_R16G16B16A16_UNORM || f == VK_FORMAT_R16G16B16A16_SFLOAT);
         // BGRA8 直写输出需要库支持（上游能力位 FXRT_CAP_BGRA_OUTPUT / FXRT_BGRA_OUTPUT）
         bool bgraOutCap = false;
         if (f == VK_FORMAT_B8G8R8A8_UNORM && g_fx.api.getCaps) {
@@ -2150,27 +2236,40 @@ static VkResult myCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInf
             if (g_fx.api.getCaps(d->phys, d->device, d->queueFamily, &fc) == FXRT_OK &&
                 (fc.flags & FXRT_CAP_BGRA_OUTPUT)) bgraOutCap = true;
         }
-        bool directOutFmt = directInFmt && (f != VK_FORMAT_B8G8R8A8_UNORM || bgraOutCap);
-        if (directInFmt) {
+        const bool directOutFmt = directFmt && (f != VK_FORMAT_B8G8R8A8_UNORM || bgraOutCap);
+        const bool wantIn = directFmt && g_global->cfg.directIngest != 0;
+        const bool wantOut = directOutFmt && g_global->cfg.directOutput != 0;
+        if (wantIn || wantOut) {
             VkFormatProperties fp{};
             auto gpfp = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(d->gipa(d->instance, "vkGetPhysicalDeviceFormatProperties"));
             if (gpfp) gpfp(d->phys, f, &fp);
-            uint32_t need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
-                            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-            if (directOutFmt) need |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
-            uint32_t wantUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-            if (directOutFmt) wantUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
-            uint32_t supportedUsages = haveCaps ? caps.supportedUsageFlags : wantUsage;
-            if ((fp.optimalTilingFeatures & need) == need && (supportedUsages & wantUsage) == wantUsage) {
-                info.imageUsage |= wantUsage;
-                directOutUsable = directOutFmt;
+            const uint32_t supportedUsages = haveCaps ? caps.supportedUsageFlags
+                : (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            const uint32_t inFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+            const uint32_t inUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            if (wantIn && (fp.optimalTilingFeatures & inFeatures) == inFeatures &&
+                (supportedUsages & inUsage) == inUsage) {
+                info.imageUsage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+                directInUsable = true;
+            } else if (wantIn) {
+                FXLOG("direct ingest unavailable for format %d on this surface; using copy input", (int)f);
+            }
+            if (wantOut && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+                (supportedUsages & VK_IMAGE_USAGE_STORAGE_BIT)) {
+                info.imageUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
+                directOutUsable = true;
+            } else if (wantOut) {
+                FXLOG("direct output unavailable for format %d on this surface; using internal output+copy", (int)f);
             }
         }
     }
     uint32_t mult = (uint32_t)g_global->cfg.multiplier;
     const uint32_t origMinImageCount = info.minImageCount;
-    info.minImageCount = origMinImageCount + (mult - 1) + 2;
-    info.minImageCount = std::min<uint32_t>(info.minImageCount, 8);
+    const uint32_t extraImages = (uint32_t)std::max(0, g_global->cfg.extraImages);
+    const uint32_t wantImages = (uint32_t)std::min<uint64_t>(
+        (uint64_t)origMinImageCount + (uint64_t)(mult - 1) + extraImages, 8u);
+    info.minImageCount = wantImages;
     if (haveCaps && caps.maxImageCount) info.minImageCount = std::min(info.minImageCount, caps.maxImageCount);
     // 不能因为我们的 cap/追加请求把应用原始要求的 minImageCount 压低（否则应用可能收到少于请求的图像）
     if (info.minImageCount < origMinImageCount) info.minImageCount = origMinImageCount;
@@ -2230,13 +2329,19 @@ static VkResult myCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInf
     VkPresentModeKHR dynModes[2] = {origMode, VK_PRESENT_MODE_FIFO_LATEST_READY_KHR};
     VkSwapchainPresentModesCreateInfoKHR dynModesCi{};
     const void* origPresentPNext = info.pNext;
+    bool fifoToMailbox = false;
+    const bool policyLatest = g_global->cfg.presentModePolicy == FX_PM_LATEST;
+    const bool policyAuto = g_global->cfg.presentModePolicy == FX_PM_AUTO;
+    const bool policyMailbox = g_global->cfg.presentModePolicy == FX_PM_MAILBOX;
+    const bool forceLatest = policyLatest ||
+        (policyAuto && g_global->cfg.fifoLatestSet && g_global->cfg.fifoLatest);
     if (wantsLatest && wantsFifo && latestSupported) {
-        if (g_global->cfg.fifoLatestSet && g_global->cfg.fifoLatest) {
+        if (forceLatest) {
             // 显式强制：全程使用 FIFO_LATEST_READY（与旧行为一致）
             info.presentMode = VK_PRESENT_MODE_FIFO_LATEST_READY_KHR;
             usedMode = info.presentMode;
             fifoLatest = true;
-        } else if (!g_global->cfg.fifoLatestSet && g_global->cfg.async && d->asyncQueue != VK_NULL_HANDLE &&
+        } else if (policyAuto && !g_global->cfg.fifoLatestSet && g_global->cfg.async && d->asyncQueue != VK_NULL_HANDLE &&
                    !d->asyncShared && g_global->cfg.swapchainMaint && d->hasSwapchainMaint && latestCompatible) {
             // 自动 VSync 适配：创建时同时登记 FIFO 与 FIFO_LATEST_READY，present 时按需选择
             dynModesCi.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_KHR;
@@ -2245,10 +2350,24 @@ static VkResult myCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInf
             dynModesCi.pPresentModes = dynModes;
             info.pNext = &dynModesCi;
             fifoDynamic = true;
-        } else if (!g_global->cfg.fifoLatestSet && g_global->cfg.async && d->asyncQueue != VK_NULL_HANDLE &&
+        } else if (policyAuto && !g_global->cfg.fifoLatestSet && g_global->cfg.async && d->asyncQueue != VK_NULL_HANDLE &&
                    !d->asyncShared && g_global->cfg.swapchainMaint && d->hasSwapchainMaint) {
             FXLOG("FIFO_LATEST_READY runtime mode disabled: surface present mode compatibility/instance extensions missing");
         }
+    } else if (policyLatest && wantsFifo && !latestSupported) {
+        FXLOG("FRAYXEL_PRESENT_MODE=latest requested but FIFO_LATEST_READY unavailable; keeping app present mode");
+    }
+    // FIFO -> MAILBOX（afmf-linux 的 AFMF_PRESENT_MODE=auto 策略）：FIFO 下每次 present 占一个
+    // vblank，层补帧翻倍 present 后高源帧率会挤掉真实帧；MAILBOX 只保留最新帧，避免丢真实帧。
+    // 应用使用显式 present-mode 列表时保持不动，避免违反 VkSurfacePresentModeCompatibilityKHR 约束。
+    const bool mailboxAllowedByPolicy = policyMailbox || (policyAuto && !(g_global->cfg.fifoLatestSet && g_global->cfg.fifoLatest));
+    if (!fifoLatest && !fifoDynamic && wantsFifo && !hasExplicitPresentModes && mailboxAllowedByPolicy &&
+        fxSurfaceOffersPresentMode(d, info.surface, VK_PRESENT_MODE_MAILBOX_KHR)) {
+        info.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+        usedMode = info.presentMode;
+        fifoToMailbox = true;
+    } else if (policyMailbox && wantsFifo && !hasExplicitPresentModes) {
+        FXLOG("FRAYXEL_PRESENT_MODE=mailbox requested but surface does not offer MAILBOX (or explicit present modes in use); keeping %d", (int)origMode);
     }
 
     VkResult r = d->createSwapchain(device, &info, alloc, scOut);
@@ -2258,22 +2377,25 @@ static VkResult myCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInf
         info.pNext = origPresentPNext;
         r = d->createSwapchain(device, &info, alloc, scOut);
     }
+    if (r != VK_SUCCESS && fifoToMailbox) {
+        FXLOG("createSwapchainKHR with MAILBOX failed %d; retry with app present mode %d", (int)r, (int)origMode);
+        fifoToMailbox = false;
+        info.presentMode = origMode;
+        usedMode = origMode;
+        r = d->createSwapchain(device, &info, alloc, scOut);
+    }
     if (r != VK_SUCCESS) { FXLOG("createSwapchainKHR failed %d", (int)r); return r; }
 
     auto* sc = new FxSwapchain();
     sc->sc = *scOut; sc->d = d; sc->format = info.imageFormat; sc->colorSpace = info.imageColorSpace; sc->extent = info.imageExtent;
     sc->origPresentMode = origMode; sc->usedPresentMode = usedMode; sc->fifoLatestReady = fifoLatest;
     sc->fifoLatestDynamic = fifoDynamic;
+    sc->fifoToMailbox = fifoToMailbox;
     if (fifoLatest) FXLOG("present mode FIFO -> FIFO_LATEST_READY (forced)");
     else if (fifoDynamic) FXLOG("present mode FIFO/FIFO_LATEST_READY runtime (deadline+VSync adaptive)");
-    {
-        VkFormat f = info.imageFormat;
-        bool directInFmt = (f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_R8G8B8A8_UNORM ||
-                            f == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
-                            f == VK_FORMAT_R16G16B16A16_UNORM || f == VK_FORMAT_R16G16B16A16_SFLOAT);
-        sc->directCurrent = directInFmt && ((info.imageUsage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0);
-        sc->directOutput = directOutUsable;
-    }
+    else if (fifoToMailbox) FXLOG("present mode FIFO -> MAILBOX (app asked %d; high-rate FIFO present preservation)", (int)origMode);
+    sc->directCurrent = directInUsable && ((info.imageUsage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0);
+    sc->directOutput = directOutUsable;
     uint32_t n = 0;
     VkResult gir = d->getSwapchainImages(device, *scOut, &n, nullptr);
     if ((gir != VK_SUCCESS && gir != VK_INCOMPLETE) || n == 0) {
@@ -2305,7 +2427,7 @@ static VkResult myCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInf
         sc->swapchainMaintActive = ok;
         FXLOG("swapchain maintenance1 present fences=%s", ok ? "on" : "off");
     }
-    FXLOG("swapchain created %ux%u fmt=%d images=%u directIn=%d directOut=%d presentWait2=%d", sc->extent.width, sc->extent.height, (int)sc->format, n, (int)sc->directCurrent, (int)sc->directOutput, (int)sc->presentWaitActive);
+    FXLOG("swapchain created %ux%u fmt=%d images=%u origImages=%u extra=%u directIn=%d directOut=%d presentWait2=%d", sc->extent.width, sc->extent.height, (int)sc->format, n, origMinImageCount, extraImages, (int)sc->directCurrent, (int)sc->directOutput, (int)sc->presentWaitActive);
     bool asyncPresentSupported = false;
     if (d->asyncFamily != UINT32_MAX && d->gipa && d->instance) {
         auto gss = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(
@@ -2739,15 +2861,23 @@ static void fxWorkerMain(FxSwapchain* sc) {
             if (job->genCount > 0) {
                 const int origGen = job->genCount;
                 const uint64_t acqBudgetNs = (uint64_t)std::clamp<double>(job->acqBudgetNs, 2'000'000.0, 33'000'000.0);
-                int got = std::min(job->acquiredGen, origGen);
+                int got = 0;
                 bool hardFail = false;
                 VkResult hardRes = VK_SUCCESS;
                 for (int j = got; j < origGen; ++j) {
                     auto start = std::chrono::steady_clock::now();
                     bool ok = false;
                     for (;;) {
+                        if (sc->stop.load(std::memory_order_acquire)) break;
+                        const uint64_t elapsedNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - start).count();
+                        if (elapsedNs >= acqBudgetNs) break;
+                        // 把剩余预算按最长 1ms 一片交给驱动等待，释放 wsiLock 让 presenter 有机会呈现并还图；
+                        // 不再 50us 自旋轮询，显著降低 CPU 唤醒与线程争用。
+                        const uint64_t slice = std::min<uint64_t>(acqBudgetNs - elapsedNs, 1'000'000ull);
+                        const auto callStart = std::chrono::steady_clock::now();
                         sc->wsiTake();
-                        VkResult ar = d->acquireNextImage(d->device, sc->sc, 0, s.genAcquireSem[curSlot][j], VK_NULL_HANDLE, &job->genIndices[j]);
+                        VkResult ar = d->acquireNextImage(d->device, sc->sc, slice, s.genAcquireSem[curSlot][j], VK_NULL_HANDLE, &job->genIndices[j]);
                         sc->wsiGive();
                         if (ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR) {
                             ok = true;
@@ -2759,10 +2889,11 @@ static void fxWorkerMain(FxSwapchain* sc) {
                             FXLOG("worker acquire gen %d failed %d", j, (int)ar);
                             break;
                         }
-                        auto el = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - start).count();
-                        if (el >= acqBudgetNs || sc->stop.load(std::memory_order_acquire)) break;
-                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                        // 个别驱动对 timeout 片立即返回 VK_TIMEOUT：补一个极短睡眠避免 worker 空转。
+                        const uint64_t callNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - callStart).count();
+                        if (callNs < 50'000ull)
+                            std::this_thread::sleep_for(std::chrono::microseconds(50));
                     }
                     if (!ok) break;
                     ++got;
@@ -3514,6 +3645,38 @@ static void fxSetPresentQueryCount(const VkPresentInfoKHR* info, uint32_t report
         p = *reinterpret_cast<const void* const*>(reinterpret_cast<const char*>(p) + sizeof(void*));
     }
 }
+// 异步 presenter 无法保存应用 present pNext 中任意未知结构的调用期指针；遇到未知 sType 时
+// 必须停止异步路径并回退到同步内联 present（保留应用原始链），而不是静默丢弃扩展数据。
+static bool fxPresentChainAsyncSupported(const VkPresentInfoKHR* info, uint32_t* outBadType) {
+    const void* p = info ? info->pNext : nullptr;
+    for (int depth = 0; p && depth < 64; ++depth) {
+        const uint32_t st = *reinterpret_cast<const uint32_t*>(p);
+        bool known = false;
+        switch (st) {
+            case FX_LSFGVK_TYPE_PRESENT_QUERY:
+            case VK_STRUCTURE_TYPE_PRESENT_ID_KHR:
+            case VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR:
+            case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR:
+            case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR:
+            case VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT:
+            case VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR: // 仅损坏区域提示；生成帧覆盖整帧，按 afmf-linux 忽略
+                known = true;
+                break;
+            default:
+                break;
+        }
+        if (!known) {
+            if (outBadType) *outBadType = st;
+            return false;
+        }
+        const void* next = *reinterpret_cast<const void* const*>(
+            reinterpret_cast<const char*>(p) + sizeof(void*));
+        if (next == p) break;
+        p = next;
+    }
+    return true;
+}
+
 static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* info) {
     if (!info) return VK_ERROR_INITIALIZATION_FAILED;
     if (info->swapchainCount == 0) {
@@ -4080,6 +4243,19 @@ static VkResult myQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
         return myQueuePresentKHR_Sync(queue, info);
     }
 
+    {
+        uint32_t badType = 0;
+        if (!fxPresentChainAsyncSupported(info, &badType)) {
+            static std::atomic<uint64_t> unkLog{0};
+            uint64_t un = ++unkLog;
+            if (un <= 3 || (un % 240) == 0)
+                FXLOG("present pNext has unsupported sType=%u; draining async and falling back to inline present (count=%llu)",
+                      badType, (unsigned long long)un);
+            if (sc->threadsStarted) fxStopThreads(sc);
+            sc->stop.store(false, std::memory_order_release);
+            return myQueuePresentKHR_Sync(queue, info);
+        }
+    }
 
     double hookBlockNs = 0.0;
     FxHookBlockGuard hookBlock(sc, &hookBlockNs);
@@ -4162,6 +4338,11 @@ static VkResult myQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
             }
         }
         p = *reinterpret_cast<const void* const*>(reinterpret_cast<const char*>(p) + sizeof(void*));
+    }
+
+    if (sc->fifoToMailbox && job.appPresentModeValid) {
+        // 层创建时已改写为 MAILBOX；应用的 per-present mode 若附带 FIFO，继续强制 MAILBOX。
+        job.appPresentMode = VK_PRESENT_MODE_MAILBOX_KHR;
     }
 
     const uint32_t swapchainIdx = (info->pImageIndices ? info->pImageIndices[0] : 0);
@@ -4373,33 +4554,8 @@ static VkResult myQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
         job.reservedCost = jobCost;
     }
 
-    // 先在应用线程快速（最多 ~300us）尝试 acquire 生成帧图像：图像立即可用时
-    // 保持与原实现相同的顺序和开销（不引入额外线程竞争）；不可用时剩余图像交给 worker 在后台继续获取，
-    // 不再让应用 present 线程长时间阻塞。
-    if (job.genCount > 0) {
-        const int origGen = job.genCount;
-        int got = 0;
-        const auto q0 = std::chrono::steady_clock::now();
-        constexpr uint64_t kQuickAcquireNs = 300'000ull;
-        for (int j = 0; j < origGen; ++j) {
-            bool ok = false;
-            for (;;) {
-                sc->wsiTake();
-                VkResult ar = d->acquireNextImage(d->device, sc->sc, 0, s.genAcquireSem[curSlot][j], VK_NULL_HANDLE, &job.genIndices[j]);
-                sc->wsiGive();
-                if (ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR) { ok = true; FXTRACE("hook acquired gen %d -> idx=%u", j, job.genIndices[j]); break; }
-                if (ar != VK_TIMEOUT && ar != VK_NOT_READY) { FXLOG("hook acquire gen %d failed %d (delegating remaining)", j, (int)ar); break; }
-                auto el = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - q0).count();
-                if (el >= kQuickAcquireNs || sc->stop.load(std::memory_order_acquire)) break;
-                std::this_thread::sleep_for(std::chrono::microseconds(50));
-            }
-            if (!ok) break;
-            ++got;
-        }
-        job.acquiredGen = got;
-        if (got < origGen)
-            FXTRACE("hook quick acquire got %d/%d (remaining delegated to worker)", got, origGen);
-    }
+    // 生成帧图像全部交给 worker 线程在后台 acquire（参考 afmf-linux 的 hook 最小化策略）：
+    // 应用 present 线程这里不再做任何 acquire 轮询，只消费应用信号量并把 job 入队，避免拖慢游戏线程。
 
     // 关键：在 hook 返回前用 asyncQueue 提交一个空 submit 消费应用的 wait semaphores，并 signal s.appSem[curSlot]
     // 这样应用立即返回，后续 worker 再等 s.appSem[curSlot]。动态分配 wait stage，避免 >6 个 wait semaphore 时
@@ -4509,20 +4665,23 @@ static VkResult myAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain,
         return d->acquireNextImage(device, swapchain, timeout, semaphore, fence, pImageIndex);
     }
     FXDIAG("acquire hook enter dev=%p sc=%p timeout=%llu", (void*)device, (void*)swapchain, (unsigned long long)timeout);
-    auto start = std::chrono::steady_clock::now();
-    uint64_t spins = 0;
+    // 与 presenter/worker 的 WSI 互斥锁分片取得：每次最多等待 1ms 由驱动阻塞，超时后释放
+    // wsiLock 让 presenter 有机会呈现并释放交换链图像，避免 50us 自旋与饿死 presenter。
+    uint64_t left = timeout;
+    uint64_t slices = 0;
     for (;;) {
+        const uint64_t slice = (left == UINT64_MAX) ? 1'000'000ull : std::min<uint64_t>(left, 1'000'000ull);
         sc->wsiTake();
-        VkResult r = d->acquireNextImage(device, swapchain, 0, semaphore, fence, pImageIndex);
+        VkResult r = d->acquireNextImage(device, swapchain, slice, semaphore, fence, pImageIndex);
         sc->wsiGive();
-        if (r != VK_TIMEOUT && r != VK_NOT_READY) { FXDIAG("acquire hook -> %d idx=%u spins=%llu", (int)r, pImageIndex ? *pImageIndex : 0u, (unsigned long long)spins); return r; }
-        if (++spins == 1000) FXDIAG("acquire hook still VK_TIMEOUT after 1000 retries sc=%p", (void*)swapchain);
-        if (timeout != UINT64_MAX) {
-            auto el = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - start).count();
-            if (el >= timeout) return VK_TIMEOUT;
+        if (r != VK_TIMEOUT && r != VK_NOT_READY) {
+            FXDIAG("acquire hook -> %d idx=%u slices=%llu", (int)r, pImageIndex ? *pImageIndex : 0u, (unsigned long long)slices);
+            return r;
         }
-        std::this_thread::sleep_for(std::chrono::microseconds(50));
+        if (++slices == 1000) FXDIAG("acquire hook still VK_TIMEOUT after 1000 slices sc=%p", (void*)swapchain);
+        if (left == UINT64_MAX) continue;
+        if (left <= slice) return r;
+        left -= slice;
     }
 }
 
@@ -4533,13 +4692,22 @@ static VkResult myAcquireNextImage2KHR(VkDevice device, const VkAcquireNextImage
 
 static VkResult myGetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR swapchain, uint32_t* pSwapchainImageCount, VkImage* pSwapchainImages) {
     FxDevice* d = nullptr;
+    FxSwapchain* sc = nullptr;
     {
         std::shared_lock<std::shared_mutex> lock(g_global->mutex);
         auto it = g_global->devices.find(device);
         if (it != g_global->devices.end()) d = it->second;
+        auto it2 = g_global->swapchains.find(swapchain);
+        if (it2 != g_global->swapchains.end()) sc = it2->second;
     }
     if (!d || !d->getSwapchainImages) return VK_ERROR_INITIALIZATION_FAILED;
-    return d->getSwapchainImages(device, swapchain, pSwapchainImageCount, pSwapchainImages);
+    // 异步线程运行期间，presenter/worker 也通过 WSI 锁访问同一 swapchain；图像查询同样需要串行化
+    // （参考 afmf-linux：vkGetSwapchainImagesKHR 与 acquire/present 共用 wsi_lock）。
+    const bool lockWsi = sc && sc->async && sc->threadsStarted;
+    if (lockWsi) sc->wsiTake();
+    VkResult r = d->getSwapchainImages(device, swapchain, pSwapchainImageCount, pSwapchainImages);
+    if (lockWsi) sc->wsiGive();
+    return r;
 }
 
 // ---- Layer entrypoint ----
@@ -4552,7 +4720,10 @@ VkResult vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* pVers
         g_global = new FxLayerGlobal();
         g_global->cfg = FxLayerConfig::load();
         if (!g_global->cfg.enabled) {
-            FXLOG("layer negotiated: disabled by FRAYXEL_LAYER_ENABLE=0 / FRAYXEL_DISABLE=1 (pure passthrough)");
+            if (g_global->cfg.gamescopePassive)
+                FXLOG("layer negotiated: disabled inside gamescope process (FRAYXEL_GAMESCOPE=1 passive; inner game gets the layer)");
+            else
+                FXLOG("layer negotiated: disabled by FRAYXEL_LAYER_ENABLE=0 / FRAYXEL_DISABLE=1 (pure passthrough)");
         } else {
         FXLOG("layer negotiated: mult=%d perf=%d balanced=%d half=%d lib=%s",
               g_global->cfg.multiplier, g_global->cfg.performance, g_global->cfg.balanced, g_global->cfg.halfFlow, g_global->cfg.libPath.c_str());
