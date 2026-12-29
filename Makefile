@@ -3,7 +3,7 @@ CXXFLAGS ?= -O2
 # make SANITIZE=1：AddressSanitizer + UndefinedBehaviorSanitizer 构建（运行时需 LD_PRELOAD 对应运行时库）
 SANITIZE ?= 0
 ifeq ($(SANITIZE),1)
-CXXFLAGS += -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+CXXFLAGS += -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 endif
 FRAYXEL_DIR ?= ../Frayxel-Frame-Generation
 FRAYXEL_INCLUDE ?= $(FRAYXEL_DIR)/native

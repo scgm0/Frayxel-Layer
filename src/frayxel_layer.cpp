@@ -37,7 +37,7 @@
 //   FRAYXEL_MULTIPLIER...
 //   FRAYXEL_BUDGET_MB=N            （Frayxel 显存预算 MB；0=自动 heap budget/6）
 //   FRAYXEL_GLOBAL_PRIORITY=0      （关闭异步队列高优先级 VK_KHR_global_priority）
-//   FRAYXEL_PRESENT_WAIT=0         （关闭 present_id2/present_wait2 精确 pacing）
+//   FRAYXEL_PRESENT_WAIT=0         （关闭 present_id2/present_wait2 扩展启用与层对无自有 id 帧的 present id 补充；层自身不调用 vkWaitForPresent*）
 //   FRAYXEL_SWAPCHAIN_MAINTENANCE=0（关闭 swapchain_maintenance1 present fence）
 //   FRAYXEL_MEMORY_PRIORITY=0      （关闭 VK_EXT_memory_priority 显存优先级）
 //   FRAYXEL_ASYNC=0                （关闭异步 presenter 线程，回退同步路径）
@@ -219,7 +219,7 @@ struct FxLayerConfig {
     bool fifoLatest = false;  // FRAYXEL_FIFO_LATEST_READY=1 强制换成 FIFO_LATEST_READY（0 禁用自动 VSync 适配）
     bool fifoLatestSet = false; // FRAYXEL_FIFO_LATEST_READY 是否显式设置
     bool globalPriority = true;  // FRAYXEL_GLOBAL_PRIORITY=0 关闭异步队列高优先级（VK_KHR_global_priority）
-    bool presentWait = true;     // FRAYXEL_PRESENT_WAIT=0 关闭 present_id2/present_wait2 精确 pacing
+    bool presentWait = true;     // FRAYXEL_PRESENT_WAIT=0 关闭 present_id2/present_wait2 扩展与补 id（层自身不作 wait pacing）
     bool swapchainMaint = true;  // FRAYXEL_SWAPCHAIN_MAINTENANCE=0 关闭换图 present fence 跟踪
     bool memoryPriority = true;  // FRAYXEL_MEMORY_PRIORITY=0 关闭显存优先级（VK_EXT_memory_priority）
     int64_t budgetMB = 0;     // FRAYXEL_BUDGET_MB：>0 时通过 VK_EXT_memory_budget 限制 Frayxel 显存预算；0=自动（1/6 heap budget）
@@ -382,6 +382,7 @@ struct FxDevice {
     PFN_vkQueuePresentKHR presentKHR = nullptr;
     PFN_vkGetSwapchainImagesKHR getSwapchainImages = nullptr;
     PFN_vkAcquireNextImageKHR acquireNextImage = nullptr;
+    PFN_vkAcquireNextImage2KHR acquireNextImage2 = nullptr;
     PFN_vkCreateCommandPool createCommandPool = nullptr;
     PFN_vkDestroyCommandPool destroyCommandPool = nullptr;
     PFN_vkAllocateCommandBuffers allocateCommandBuffers = nullptr;
@@ -501,6 +502,9 @@ struct FxSwapchain {
     uint64_t presentIdSeq = 0;        // 递增 present id
     std::vector<VkFence> presentFences; // 每张 swapchain 图像的 present 完成 fence（swapchain_maintenance1）
     std::mutex mtx;
+    std::mutex sdkMutex;          // 串行化 Frayxel stream 上的所有 SDK 调用（host 契约：Serialize calls）
+    bool syncPendingRetire[FXRT_SLOT_COUNT]{}; // 同步路径：已 submitted、等待 retire 的 slot
+    int syncRetireGen[FXRT_SLOT_COUNT]{};      // 同步路径：对应 retire 的生成帧数（timing 用）
 
     // ---- 异步 presenter（参考 afmf-linux 的 worker + presenter 线程模型） ----
     bool async = false;         // 是否走异步路径
@@ -554,6 +558,8 @@ struct FxSwapchain {
         bool resetBefore = false;          // 零生成快路径恢复后首帧：以 FXRT_RESET_BEFORE 重建 Frayxel 历史
         bool skipFrayxel = false;          // Frayxel 连续失败冷却期间：跳过 SDK 记录，只消费 app semaphore
         bool frayxelAccepted = false;      // worker 已向 SDK submitted 成功：presenter 才调用 retire
+        bool presentSemValid = true;       // false：fail-safe submit 失败，presenter 直接等待 appSem 呈现真实帧
+        bool useAcquireSemForGen = false;  // fail-safe submit 失败时，生成图直接等 genAcquireSem 呈现归还（不泄漏）
         int reservedCost = 0;              // hook 预定的图像预算（genCount+1）；worker 降级时同步调整
         double intervalSnapNs = 0.0;       // 入队时的应用帧间隔 EMA 快照（presenter 对齐网格用）
         double acqBudgetNs = 6'000'000.0;  // worker 获取生成帧图像的时间预算（ns；按 1ms 片等待驱动释放图像）
@@ -570,10 +576,14 @@ struct FxSwapchain {
     int inFlightCost = 0; // 在途作业占用的 swapchain 图像预算总和（每 job = genCount + 1）
     bool slotBusy[FXRT_SLOT_COUNT]{}; // 由 jobLock 保护：该 slot 是否还有未 retire 的帧
     std::deque<uint32_t> retireQ;     // 由 presenter 线程独占访问：待 retire 的 slot
+    std::atomic<int> retirePending{0}; // retireQ 中待 retire 数量（drain 判断用，随 push/erase 更新）
     int retireGen[FXRT_SLOT_COUNT]{}; // 由 presenter 线程独占访问：对应 retireQ 的帧 job.genCount
     std::atomic<int> suspendGenFrames{0};        // Frayxel record 连续失败后暂停生成帧数（hook 递减）
+    std::atomic<bool> streamBroken{false};       // submitted 失败 / DEVICE_LOST：SDK stream 不再可用，跳过 SDK 直到交换链销毁
+    std::atomic<bool> workerDone{false};         // worker 线程已退出（fxStopThreads 清理顺序判断用）
     int syncFailCount = 0;                       // 同步路径 record 失败累计（sc->mtx 保护）
     int syncSuccessStreak = 0;                   // 同步路径连续成功数（60 次清零失败累计）
+    std::atomic<bool> syncStreamBroken{false};   // 同步路径 submitted 失败/DEVICE_LOST：不再调用 SDK，仅透传
     // GPU fence 延迟测量（worker 写 submitNs/递增 seq；presenter 轮询 fence 并更新 EMA/governor）
     std::atomic<uint64_t> gpuSlotSubmitNs[FXRT_SLOT_COUNT]{};
     std::atomic<uint64_t> gpuSlotSeq[FXRT_SLOT_COUNT]{};
@@ -622,7 +632,7 @@ struct FxSwapchain {
     double measuredDisplayNs = 0.0; // present fence 完成间隔 EMA（presenter 线程独占，当前只用于 auto displayHz）
     double presentFencePollLastNs = 0.0;
     uint32_t displaySamples = 0;
-    int autoDisplayHz = 0;
+    std::atomic<int> autoDisplayHz{0};
     int candidateDisplayHz = 0;      // 自动刷新率切换候选（迟滞：需连续多个稳定样本）
     int candidateDisplaySamples = 0;
     bool autoDisplayWarned = false;  // auto 估计不可用提示（仅一次）
@@ -741,6 +751,7 @@ static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock:
     if (c.minFps > 0.0) {
         std::lock_guard<std::mutex> pl(sc->phaseMtx);
         const double floorPeriod = 1e9 / c.minFps;
+        const double recoverPeriod = floorPeriod / 0.9; // 恢复到 >0.9×N fps（间隔 < floorPeriod/0.9）才解除暂停
         if (sc->intervalNs > 0.0) {
             if (!sc->minFpsBlocked && sc->intervalNs > floorPeriod) {
                 sc->minFpsBlocked = true;
@@ -748,9 +759,10 @@ static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock:
                 uint64_t mn = ++mflog;
                 if (mn <= 3 || (mn % 240) == 0)
                     FXLOG("FRAYXEL_MIN_FPS=%.1f: source %.2fms > floor %.2fms; pausing generation", c.minFps, sc->intervalNs / 1e6, floorPeriod / 1e6);
-            } else if (sc->minFpsBlocked && sc->intervalNs < floorPeriod * 0.9) {
+            } else if (sc->minFpsBlocked && sc->intervalNs < recoverPeriod) {
                 sc->minFpsBlocked = false;
-                FXLOG("FRAYXEL_MIN_FPS=%.1f: source %.2fms recovered; resuming generation", c.minFps, sc->intervalNs / 1e6);
+                FXLOG("FRAYXEL_MIN_FPS=%.1f: source %.2fms < recover %.2fms (%.1f%% of floor); resuming generation",
+                      c.minFps, sc->intervalNs / 1e6, recoverPeriod / 1e6, 100.0 * floorPeriod / recoverPeriod);
             }
         }
         minBlocked = sc->minFpsBlocked;
@@ -1239,7 +1251,10 @@ static void fxDestroyStream(FxDevice* d, FxSwapchain* sc) {
     if (s.stream || s.valid) {
         if (d->deviceWaitIdle) d->deviceWaitIdle(d->device);
         fxShimBindDevice(d);
-        if (g_fx.ok && s.stream) g_fx.api.destroy(s.stream);
+        if (g_fx.ok && s.stream) {
+            if (sc) { std::lock_guard<std::mutex> sl(sc->sdkMutex); g_fx.api.destroy(s.stream); }
+            else g_fx.api.destroy(s.stream);
+        }
     }
     s.stream = nullptr;
     for (int i = 0; i < FXRT_SLOT_COUNT; ++i) {
@@ -1402,6 +1417,14 @@ static bool fxCreateStream(FxDevice* d, FxSwapchain* sc) {
             s.hdrColor = 0;
             r = g_fx.api.create(d->phys, d->device, d->queueFamily, &cfg, budgetBytes, &s.stream);
             if (r != FXRT_OK) { FXLOG("api.create retry failed: %d (%s)", r, g_fx.api.lastError()); s.stream = nullptr; return failStream(); }
+        }
+    }
+    if (!s.hdrColor && g_fx.api.queryFormat) {
+        uint32_t flags = 0;
+        int qr = g_fx.api.queryFormat(s.stream, (uint32_t)fxFmt, &flags);
+        if (qr != FXRT_OK || (flags & (FX_FORMAT_INPUT | FX_FORMAT_OUTPUT)) != (FX_FORMAT_INPUT | FX_FORMAT_OUTPUT)) {
+            FXLOG("SDR format %d rejected by stream (query=%d flags=0x%x); layer inactive for this swapchain", (int)fxFmt, qr, flags);
+            return failStream();
         }
     }
     s.width = sc->extent.width; s.height = sc->extent.height;
@@ -1849,10 +1872,21 @@ static VkResult myCreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo* 
         }
     }
     VkPhysicalDeviceFeatures patchedBaseFeatures{};
+    VkPhysicalDeviceFeatures2 ownBaseFeatures2{};
     bool usePatchedBaseFeatures = false;
+    bool useOwnBaseFeatures2 = false;
     if (appFeatures2) {
+        // 应用已有 Features2：原位补位（Frayxel 必需）；不设置 pEnabledFeatures。
         if (hasStorageWrite) appFeatures2->features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
         if (hasStorageExtended) appFeatures2->features.shaderStorageImageExtendedFormats = VK_TRUE;
+    } else if (props2Ok) {
+        // 避免 pEnabledFeatures 与 pNext 中的特性结构（Vulkan11/12/13Features、扩展 Features 结构）
+        // 同时出现触发 VUID；统一改用自有 VkPhysicalDeviceFeatures2 放在 pNext 链头部。
+        ownBaseFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        ownBaseFeatures2.features = origInfo->pEnabledFeatures ? *origInfo->pEnabledFeatures : VkPhysicalDeviceFeatures{};
+        if (hasStorageWrite) ownBaseFeatures2.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+        if (hasStorageExtended) ownBaseFeatures2.features.shaderStorageImageExtendedFormats = VK_TRUE;
+        useOwnBaseFeatures2 = true;
     } else {
         patchedBaseFeatures = origInfo->pEnabledFeatures ? *origInfo->pEnabledFeatures : VkPhysicalDeviceFeatures{};
         if (hasStorageWrite) patchedBaseFeatures.shaderStorageImageWriteWithoutFormat = VK_TRUE;
@@ -1923,7 +1957,8 @@ static VkResult myCreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo* 
     // ---- 查询本机设备支持的可选特性（不改动应用已有扩展/特性，只在缺失时追加） ----
     auto enumExt = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(instGipa(instance, "vkEnumerateDeviceExtensionProperties"));
     bool devHasSync2 = false, devHasFifoLatestKhr = false, devHasFifoLatestExt = false, devHasMemBudget = false;
-    bool devHasGlobalPrioKhr = false, devHasMemPrio = false, devHasPresentId2 = false, devHasPresentWait2Ext = false, devHasSwapMaintenance = false;
+    bool devHasGlobalPrioKhr = false, devHasMemPrio = false, devHasPresentId2 = false, devHasPresentWait2Ext = false;
+    bool devHasSwapMaintKhr = false, devHasSwapMaintExt = false, devHasSwapMaintenance = false;
     if (enumExt) {
         uint32_t ec = 0;
         if (enumExt(phys, nullptr, &ec, nullptr) == VK_SUCCESS && ec) {
@@ -1934,17 +1969,17 @@ static VkResult myCreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo* 
                     if (!strcmp(e.extensionName, VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME)) devHasFifoLatestKhr = true;
                     if (!strcmp(e.extensionName, VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME)) devHasFifoLatestExt = true;
                     if (!strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) devHasMemBudget = true;
-                    if (!strcmp(e.extensionName, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) ||
-                        !strcmp(e.extensionName, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME)) devHasGlobalPrioKhr = true;
+                    if (!strcmp(e.extensionName, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME)) devHasGlobalPrioKhr = true;
                     if (!strcmp(e.extensionName, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME)) devHasMemPrio = true;
                     if (!strcmp(e.extensionName, VK_KHR_PRESENT_ID_2_EXTENSION_NAME)) devHasPresentId2 = true;
                     if (!strcmp(e.extensionName, VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME)) devHasPresentWait2Ext = true;
-                    if (!strcmp(e.extensionName, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) ||
-                        !strcmp(e.extensionName, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)) devHasSwapMaintenance = true;
+                    if (!strcmp(e.extensionName, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)) devHasSwapMaintKhr = true;
+                    if (!strcmp(e.extensionName, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)) devHasSwapMaintExt = true;
                 }
             }
         }
     }
+    devHasSwapMaintenance = devHasSwapMaintKhr || devHasSwapMaintExt;
     // 追加扩展（若应用未启用）
     std::vector<const char*> extList;
     for (uint32_t i = 0; i < origInfo->enabledExtensionCount; ++i)
@@ -1963,22 +1998,29 @@ static VkResult myCreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo* 
     // 缺失前置条件时跳过我们自己的扩展，而不是产生 VUID-vkCreateDevice-ppEnabledExtensionNames-01387。
     if (canProps2Ext && devHasSync2 && !fxHasDeviceExtension(origInfo, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME))
         addExt(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
-    if (canProps2Ext && devHasFifoLatestKhr && !fxHasDeviceExtension(origInfo, VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME))
-        addExt(VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
-    else if (canProps2Ext && devHasFifoLatestExt && !fxHasDeviceExtension(origInfo, VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME))
-        addExt(VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
+    if (canProps2Ext && !fxHasDeviceExtension(origInfo, VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME) &&
+        !fxHasDeviceExtension(origInfo, VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME)) {
+        if (devHasFifoLatestKhr) addExt(VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
+        else if (devHasFifoLatestExt) addExt(VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
+    }
     if (canProps2Ext && devHasMemBudget && !fxHasDeviceExtension(origInfo, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
         addExt(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     if (canProps2Ext && g_global->cfg.memoryPriority && devHasMemPrio && !fxHasDeviceExtension(origInfo, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME))
         addExt(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
-    if (canProps2Ext && g_global->cfg.globalPriority && devHasGlobalPrioKhr && !fxHasDeviceExtension(origInfo, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME))
+    if (canProps2Ext && g_global->cfg.globalPriority && devHasGlobalPrioKhr &&
+        !fxHasDeviceExtension(origInfo, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) &&
+        !fxHasDeviceExtension(origInfo, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME))
         addExt(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
     if (canProps2Ext && haveSurfaceCaps2 && g_global->cfg.presentWait && devHasPresentId2 && !fxHasDeviceExtension(origInfo, VK_KHR_PRESENT_ID_2_EXTENSION_NAME))
         addExt(VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
     if (canProps2Ext && haveSurfaceCaps2 && g_global->cfg.presentWait && devHasPresentWait2Ext && !fxHasDeviceExtension(origInfo, VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME))
         addExt(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
-    if (canProps2Ext && haveSurfaceMaint1 && g_global->cfg.swapchainMaint && devHasSwapMaintenance && !fxHasDeviceExtension(origInfo, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME))
-        addExt(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+    if (canProps2Ext && haveSurfaceMaint1 && g_global->cfg.swapchainMaint && devHasSwapMaintenance &&
+        !fxHasDeviceExtension(origInfo, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) &&
+        !fxHasDeviceExtension(origInfo, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)) {
+        if (devHasSwapMaintKhr) addExt(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+        else if (devHasSwapMaintExt) addExt(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+    }
 
     // 扫描 pNext 链：已有对应特性结构则沿用（Vulkan13Features 与独立结构不能同时出现）
     auto hasExt = [&](const char* e) {
@@ -2077,7 +2119,8 @@ static VkResult myCreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo* 
         if (globalPrioStructPresent) { useGlobalPrio = globalPrioStructValue; }
         else { ownGlobalPrio.pNext = featureChain; featureChain = &ownGlobalPrio; useGlobalPrio = true; }
     }
-    if (g_global->cfg.swapchainMaint && devHasSwapMaintenance && hasExt(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) && supSwapMaint) {
+    if (g_global->cfg.swapchainMaint && devHasSwapMaintenance &&
+        (hasExt(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) || hasExt(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)) && supSwapMaint) {
         if (swapMaintStructPresent) { useSwapMaint = swapMaintStructValue; }
         else { ownSwapMaint.pNext = featureChain; featureChain = &ownSwapMaint; useSwapMaint = true; }
     }
@@ -2093,6 +2136,10 @@ static VkResult myCreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo* 
     // 构造带额外队列的 VkDeviceCreateInfo（若需追加）
     std::vector<VkDeviceQueueCreateInfo> qcis;
     std::vector<std::vector<float>> qprios;
+    if (useOwnBaseFeatures2) {
+        ownBaseFeatures2.pNext = featureChain;
+        featureChain = &ownBaseFeatures2;
+    }
     VkDeviceCreateInfo patchedInfo = *origInfo;
     if (usePatchedBaseFeatures) patchedInfo.pEnabledFeatures = &patchedBaseFeatures;
     VkDeviceQueueGlobalPriorityCreateInfoKHR qgprio{};
@@ -2152,8 +2199,8 @@ static VkResult myCreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo* 
         useSync2 = false; useFifo = false; useMemPrio = false; useGlobalPrio = false; usePresentId2 = false; usePresentWait2 = false; useSwapMaint = false;
         res = createDevice(phys, &patchedInfo, alloc, device);
     }
-    if (res != VK_SUCCESS && (asyncFam != UINT32_MAX && !asyncShared && setLoaderData)) {
-        // 额外 queue 请求可能失败（如驱动不接受）：用应用原始请求重试，退回共享/同步
+    if (res != VK_SUCCESS) {
+        // 任何 patch（扩展列表/特性结构/额外队列）都失败：最后用应用原始请求重试，退回共享/同步/仅应用扩展。
         const_cast<VkLayerDeviceCreateInfo*>(chain)->u.pLayerInfo = nextLink;
         asyncFam = UINT32_MAX; asyncIdx = 0; asyncShared = false;
         useSync2 = false; useFifo = false; useMemPrio = false; useGlobalPrio = false; usePresentId2 = false; usePresentWait2 = false; useSwapMaint = false;
@@ -2173,6 +2220,7 @@ static VkResult myCreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo* 
         d->presentKHR = reinterpret_cast<PFN_vkQueuePresentKHR>(gpd("vkQueuePresentKHR"));
         d->getSwapchainImages = reinterpret_cast<PFN_vkGetSwapchainImagesKHR>(gpd("vkGetSwapchainImagesKHR"));
         d->acquireNextImage = reinterpret_cast<PFN_vkAcquireNextImageKHR>(gpd("vkAcquireNextImageKHR"));
+        d->acquireNextImage2 = reinterpret_cast<PFN_vkAcquireNextImage2KHR>(gpd("vkAcquireNextImage2KHR"));
         d->createCommandPool = reinterpret_cast<PFN_vkCreateCommandPool>(gpd("vkCreateCommandPool"));
         d->destroyCommandPool = reinterpret_cast<PFN_vkDestroyCommandPool>(gpd("vkDestroyCommandPool"));
         d->allocateCommandBuffers = reinterpret_cast<PFN_vkAllocateCommandBuffers>(gpd("vkAllocateCommandBuffers"));
@@ -2377,7 +2425,17 @@ static VkResult myCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInf
     // 增加 TRANSFER_SRC/DST；SAMPLED 直读输入与 STORAGE 直写输出分开按需请求。
     // 参考 afmf-linux：STORAGE usage 可能影响游戏自身渲染（驱动放弃压缩），direct output 默认关闭；
     // direct ingest 默认开启，但也可用 FRAYXEL_DIRECT_INGEST=0 关闭。
-    info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const uint32_t origImageUsage = info.imageUsage;
+    bool swapchainUnsupported = false;
+    {
+        const uint32_t needTransfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (!haveCaps || (caps.supportedUsageFlags & needTransfer) == needTransfer) {
+            info.imageUsage |= needTransfer;
+        } else {
+            swapchainUnsupported = true;
+            FXLOG("surface does not support TRANSFER_SRC|TRANSFER_DST usage; layer inactive for this swapchain");
+        }
+    }
     bool directInUsable = false;
     bool directOutUsable = false;
     {
@@ -2429,6 +2487,19 @@ static VkResult myCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInf
     if (haveCaps && caps.maxImageCount) info.minImageCount = std::min(info.minImageCount, caps.maxImageCount);
     // 不能因为我们的 cap/追加请求把应用原始要求的 minImageCount 压低（否则应用可能收到少于请求的图像）
     if (info.minImageCount < origMinImageCount) info.minImageCount = origMinImageCount;
+
+    // 层可用性预检：不可用（不支持 transfer/格式/尺寸/库加载失败）时不要改写应用的 present mode。
+    bool formatSupported = false;
+    switch (info.imageFormat) {
+        case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_B8G8R8A8_UNORM:
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+        case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_SFLOAT: formatSupported = true; break;
+        default: break;
+    }
+    const bool extentOk = info.imageExtent.width >= 32 && info.imageExtent.height >= 32 &&
+                          info.imageExtent.width <= 16384 && info.imageExtent.height <= 16384;
+    bool layerUsable = !swapchainUnsupported && extentOk && formatSupported;
+    if (layerUsable && !g_fx.ok && !g_fx.load(g_global->cfg.libPath)) layerUsable = false;
 
     // FIFO_LATEST_READY：把应用显式选择的 FIFO/FIFO_RELAXED 改为 FIFO_LATEST_READY（若设备与 surface 支持），
     // 驱动/合成器会在垂直同步点直接取最新帧，降低补帧与呈现排队的延迟。应用用了显式列表结构则保持不动。
@@ -2491,7 +2562,7 @@ static VkResult myCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInf
     const bool policyMailbox = g_global->cfg.presentModePolicy == FX_PM_MAILBOX;
     const bool forceLatest = policyLatest ||
         (policyAuto && g_global->cfg.fifoLatestSet && g_global->cfg.fifoLatest);
-    if (wantsLatest && wantsFifo && latestSupported) {
+    if (wantsLatest && wantsFifo && latestSupported && layerUsable && !hasExplicitPresentModes) {
         if (forceLatest) {
             // 显式强制：全程使用 FIFO_LATEST_READY（与旧行为一致）
             info.presentMode = VK_PRESENT_MODE_FIFO_LATEST_READY_KHR;
@@ -2510,14 +2581,17 @@ static VkResult myCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInf
                    !d->asyncShared && g_global->cfg.swapchainMaint && d->hasSwapchainMaint) {
             FXLOG("FIFO_LATEST_READY runtime mode disabled: surface present mode compatibility/instance extensions missing");
         }
-    } else if (policyLatest && wantsFifo && !latestSupported) {
-        FXLOG("FRAYXEL_PRESENT_MODE=latest requested but FIFO_LATEST_READY unavailable; keeping app present mode");
+    } else if (policyLatest && wantsFifo) {
+        if (hasExplicitPresentModes)
+            FXLOG("FRAYXEL_PRESENT_MODE=latest skipped: app uses explicit present-mode list; keeping app present mode");
+        else if (!latestSupported || !layerUsable)
+            FXLOG("FRAYXEL_PRESENT_MODE=latest requested but FIFO_LATEST_READY unavailable or layer inactive; keeping app present mode");
     }
     // FIFO -> MAILBOX（afmf-linux 的 AFMF_PRESENT_MODE=auto 策略）：FIFO 下每次 present 占一个
     // vblank，层补帧翻倍 present 后高源帧率会挤掉真实帧；MAILBOX 只保留最新帧，避免丢真实帧。
     // 应用使用显式 present-mode 列表时保持不动，避免违反 VkSurfacePresentModeCompatibilityKHR 约束。
     const bool mailboxAllowedByPolicy = policyMailbox || (policyAuto && !(g_global->cfg.fifoLatestSet && g_global->cfg.fifoLatest));
-    if (!fifoLatest && !fifoDynamic && wantsFifo && !hasExplicitPresentModes && mailboxAllowedByPolicy &&
+    if (!fifoLatest && !fifoDynamic && wantsFifo && !hasExplicitPresentModes && mailboxAllowedByPolicy && layerUsable &&
         fxSurfaceOffersPresentMode(d, info.surface, VK_PRESENT_MODE_MAILBOX_KHR)) {
         info.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
         usedMode = info.presentMode;
@@ -2539,6 +2613,20 @@ static VkResult myCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInf
         info.presentMode = origMode;
         usedMode = origMode;
         r = d->createSwapchain(device, &info, alloc, scOut);
+    }
+    bool fallbackOriginal = false;
+    if (r != VK_SUCCESS && (fifoDynamic || fifoLatest || fifoToMailbox ||
+                            info.imageUsage != origImageUsage || info.minImageCount != origMinImageCount ||
+                            info.presentMode != origMode || info.pNext != origPresentPNext)) {
+        FXLOG("createSwapchainKHR with layer-modified usage/images/present modes failed %d; retry original app request", (int)r);
+        fifoDynamic = false; fifoLatest = false; fifoToMailbox = false;
+        info.imageUsage = origImageUsage;
+        info.minImageCount = origMinImageCount;
+        info.presentMode = origMode;
+        info.pNext = origPresentPNext;
+        usedMode = origMode;
+        r = d->createSwapchain(device, &info, alloc, scOut);
+        if (r == VK_SUCCESS) { fallbackOriginal = true; layerUsable = false; }
     }
     if (r != VK_SUCCESS) { FXLOG("createSwapchainKHR failed %d", (int)r); return r; }
 
@@ -2592,10 +2680,58 @@ static VkResult myCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInf
         if (gss && gss(d->phys, d->asyncFamily, info.surface, &sup) == VK_SUCCESS) asyncPresentSupported = (sup == VK_TRUE);
     }
     sc->async = g_global->cfg.async && d->asyncQueue != VK_NULL_HANDLE && !d->asyncShared && asyncPresentSupported;
-    if (fxCreateStream(d, sc)) {
+    if (layerUsable && !fallbackOriginal && fxCreateStream(d, sc)) {
         sc->active = true;
         if (sc->async) FXLOG("async presenter enabled for swapchain (queue family=%u idx=%u)", d->asyncFamily, d->asyncIndex);
-    } else FXLOG("stream creation failed; swapchain passthrough");
+    } else if (fallbackOriginal) {
+        sc->active = false;
+        FXLOG("swapchain recreated with original app usage/images/present mode; layer passthrough for this swapchain");
+    } else if (!layerUsable) {
+        sc->active = false;
+        FXLOG("layer inactive for this swapchain (preflight failed or unsupported usage/format/extent); passthrough");
+    } else {
+        sc->active = false;
+        FXLOG("stream creation failed; attempting restore original app swapchain request");
+        const bool modeChanged = info.presentMode != origInfo->presentMode || fifoDynamic || fifoLatest || fifoToMailbox ||
+                                 info.imageUsage != origInfo->imageUsage || info.minImageCount != origInfo->minImageCount;
+        if (modeChanged) {
+            // 层在 stream 创建前改写过交换链参数：失败时重建应用原始请求，避免应用拿到被改写但无插帧的交换链
+            // （例如 FIFO 被改成 MAILBOX 而层实际 inactive）。
+            if (d->destroyFence) for (auto& f : sc->presentFences) if (f) d->destroyFence(d->device, f, nullptr);
+            if (d->destroySwapchain) d->destroySwapchain(device, *scOut, alloc);
+            delete sc; sc = nullptr;
+            VkResult rr = d->createSwapchain(device, origInfo, alloc, scOut);
+            if (rr != VK_SUCCESS) { FXLOG("original swapchain retry failed %d; suppressing layer for this swapchain", (int)rr); return rr; }
+            auto* sc2 = new FxSwapchain();
+            sc2->sc = *scOut; sc2->d = d; sc2->format = origInfo->imageFormat;
+            sc2->colorSpace = origInfo->imageColorSpace; sc2->extent = origInfo->imageExtent;
+            sc2->origPresentMode = origInfo->presentMode; sc2->usedPresentMode = origInfo->presentMode;
+            uint32_t n2 = 0;
+            VkResult g1 = d->getSwapchainImages(device, *scOut, &n2, nullptr);
+            if ((g1 != VK_SUCCESS && g1 != VK_INCOMPLETE) || n2 == 0) {
+                if (d->destroySwapchain) d->destroySwapchain(device, *scOut, alloc);
+                delete sc2;
+                return (g1 != VK_SUCCESS && g1 != VK_INCOMPLETE) ? g1 : VK_ERROR_INITIALIZATION_FAILED;
+            }
+            std::vector<VkImage> v2(n2);
+            VkResult g2 = d->getSwapchainImages(device, *scOut, &n2, v2.data());
+            if ((g2 != VK_SUCCESS && g2 != VK_INCOMPLETE) || n2 == 0 || n2 > v2.size()) {
+                if (d->destroySwapchain) d->destroySwapchain(device, *scOut, alloc);
+                delete sc2;
+                return (g2 != VK_SUCCESS && g2 != VK_INCOMPLETE) ? g2 : VK_ERROR_INITIALIZATION_FAILED;
+            }
+            v2.resize(n2);
+            sc2->images = std::move(v2);
+            sc2->layouts.assign(n2, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+            sc2->active = false; sc2->presentWaitActive = false; sc2->swapchainMaintActive = false; sc2->async = false;
+            FXLOG("swapchain recreated with original app request (presentMode=%d usage=0x%x images=%u); passthrough",
+                  (int)sc2->usedPresentMode, (unsigned)origInfo->imageUsage, n2);
+            sc = sc2;
+        } else {
+            sc->active = false;
+            FXLOG("stream creation failed; swapchain passthrough");
+        }
+    }
     {
         std::unique_lock<std::shared_mutex> lock(g_global->mutex);
         g_global->swapchains[*scOut] = sc;
@@ -2668,16 +2804,19 @@ struct FxStatsWritePending {
     double appFps = 0.0;
     double outFps = 0.0;
     int mult = 1;
+    bool active = true;
     FxLatencyMetrics lm{};
 };
 static FxStatsWritePending g_statsWrite;
 
-static void fxQueueStatsWrite(const char* path, double appFps, double outFps, int mult, const FxLatencyMetrics& lm) {
+static void fxQueueStatsWrite(const char* path, double appFps, double outFps, int mult, bool active,
+                              const FxLatencyMetrics& lm) {
     std::lock_guard<std::mutex> lk(g_statsWrite.mtx);
     g_statsWrite.path = path;
     g_statsWrite.appFps = appFps;
     g_statsWrite.outFps = outFps;
     g_statsWrite.mult = mult;
+    g_statsWrite.active = active;
     g_statsWrite.lm = lm;
     g_statsWrite.pending = true;
     g_statsWrite.hasPending.store(true, std::memory_order_release);
@@ -2688,6 +2827,7 @@ static void fxFlushStatsWrite() {
     std::string path;
     double appFps = 0.0, outFps = 0.0;
     int mult = 1;
+    bool active = true;
     FxLatencyMetrics lm{};
     {
         std::lock_guard<std::mutex> lk(g_statsWrite.mtx);
@@ -2698,9 +2838,10 @@ static void fxFlushStatsWrite() {
         appFps = g_statsWrite.appFps;
         outFps = g_statsWrite.outFps;
         mult = g_statsWrite.mult;
+        active = g_statsWrite.active;
         lm = g_statsWrite.lm;
     }
-    fxWriteStats(path.c_str(), appFps, outFps, mult, true, &lm);
+    fxWriteStats(path.c_str(), appFps, outFps, mult, active, &lm);
 }
 
 // ---- Debug frame marker ----
@@ -2764,7 +2905,8 @@ static bool fxTimesUniform(const float* t, int n) {
 static bool fxRecordJob(FxSwapchain* sc, const FxSwapchain::Job& job, const uint32_t* genIndices,
                         VkSemaphore appWait, VkResult* outSubmit, bool* outFenceReady = nullptr,
                         bool* outRecordFailed = nullptr, bool* outRecordAccepted = nullptr,
-                        int* outRecordStatus = nullptr) {
+                        int* outRecordStatus = nullptr, bool* outSubmittedFailed = nullptr,
+                        uint64_t* outSubmitNs = nullptr) {
     FxDevice* d = sc->d;
     FxStream& s = sc->stream;
     const uint32_t curSlot = job.slot;
@@ -2778,6 +2920,8 @@ static bool fxRecordJob(FxSwapchain* sc, const FxSwapchain::Job& job, const uint
     if (outRecordFailed) *outRecordFailed = false;
     if (outRecordAccepted) *outRecordAccepted = false;
     if (outRecordStatus) *outRecordStatus = FXRT_FAILED;
+    if (outSubmittedFailed) *outSubmittedFailed = false;
+    if (outSubmitNs) *outSubmitNs = 0;
 
     auto failEarly = [&](int code) {
         if (outRecordFailed) *outRecordFailed = true;
@@ -2811,9 +2955,10 @@ static bool fxRecordJob(FxSwapchain* sc, const FxSwapchain::Job& job, const uint
     bool firstUse = !s.currentInit[curSlot];
 
     if (directIn) {
+        // 失败回退会在 TRANSFER 阶段读取 appImage，因此目标阶段/访问必须同时覆盖 COMPUTE 与 TRANSFER。
         fxImgBarrier(d, cmd, appImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
-            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
     } else {
         fxImgBarrier(d, cmd, appImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
@@ -2847,7 +2992,9 @@ static bool fxRecordJob(FxSwapchain* sc, const FxSwapchain::Job& job, const uint
         for (int j = 0; j < genCount; ++j) {
             VkImage dst = sc->images[genIndices[j]];
             fxImgBarrier(d, cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-                0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                0, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
         }
     } else {
         for (int j = 0; j < genCount; ++j) {
@@ -2879,28 +3026,29 @@ static bool fxRecordJob(FxSwapchain* sc, const FxSwapchain::Job& job, const uint
         for (int i = 0; i < genCount && i < FX_MAX_OUTPUTS; ++i) ph.times[i] = job.phaseTimes[i];
         in.multiplier = 0;
         in.outputMask = 0;
-        rr = g_fx.recordPhases(s.stream, &in, &ph, &res);
+        { std::lock_guard<std::mutex> sl(sc->sdkMutex); rr = g_fx.recordPhases(s.stream, &in, &ph, &res); }
         static std::atomic<uint64_t> pcnt{0};
         uint64_t n = ++pcnt;
         if (n <= 2 || (n % 240) == 0)
             FXLOG("recordPhases count=%d times=%s (total=%llu)", (int)ph.count,
                   ph.count > 0 ? (fxTimesUniform(ph.times, (int)ph.count) ? "uniform" : "custom") : "history-only", (unsigned long long)n);
     } else {
-        rr = g_fx.api.record(s.stream, &in, &res);
+        { std::lock_guard<std::mutex> sl(sc->sdkMutex); rr = g_fx.api.record(s.stream, &in, &res); }
     }
     bool genOk = (rr == FXRT_OK);
     bool recordAccepted = (rr == FXRT_OK || rr == FXRT_WARMUP || rr == FXRT_HISTORY_ONLY);
     auto cancelRecorded = [&]() {
         if (recordAccepted && g_fx.api.cancel) {
-            int cr = g_fx.api.cancel(s.stream, curSlot);
+            int cr;
+            { std::lock_guard<std::mutex> sl(sc->sdkMutex); cr = g_fx.api.cancel(s.stream, curSlot); }
             if (cr != FXRT_OK) FXLOG("frayxel cancel failed %d: %s", cr, g_fx.api.lastError());
         }
         recordAccepted = false;
     };
+    if (outRecordStatus) *outRecordStatus = rr;
     if (rr != FXRT_OK && rr != FXRT_WARMUP && rr != FXRT_HISTORY_ONLY) {
         FXLOG("frayxel %s failed %d: %s", job.usePhases ? "recordPhases" : "record", rr, g_fx.api.lastError());
         if (outRecordFailed) *outRecordFailed = true;
-        if (outRecordStatus) *outRecordStatus = rr;
     }
 
     if (directOut) {
@@ -2999,22 +3147,28 @@ static bool fxRecordJob(FxSwapchain* sc, const FxSwapchain::Job& job, const uint
     VkSemaphore signalSems[FX_MAX_OUTPUTS + 1] = {};
     for (int k = 0; k < genCount + 1; ++k) signalSems[k] = s.presentSem[curSlot][k];
     VkResult sr;
+    if (outSubmitNs) {
+        *outSubmitNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
     { std::lock_guard<std::mutex> al(d->asyncLock);
       sr = fxSubmit2(d, d->asyncQueue, cmd, waits.data(), stages.data(), (uint32_t)waits.size(),
                      signalSems, (uint32_t)(genCount + 1), s.fence[curSlot]); }
     *outSubmit = sr;
     if (sr != VK_SUCCESS) { FXLOG("queueSubmit failed %d", (int)sr); cancelRecorded(); return failEarly(FXRT_FAILED); }
     if (recordAccepted) {
-        int rsub = g_fx.api.submitted(s.stream, curSlot, s.fence[curSlot]);
+        int rsub;
+        { std::lock_guard<std::mutex> sl(sc->sdkMutex); rsub = g_fx.api.submitted(s.stream, curSlot, s.fence[curSlot]); }
         if (rsub != FXRT_OK) {
-            FXLOG("frayxel submitted failed %d: %s", rsub, g_fx.api.lastError());
+            // 契约：禁止把确认失败当作未执行；不 cancel/reset 已提交命令，保留 stream 状态并停用该 stream。
+            FXLOG("frayxel submitted failed %d: %s; disabling SDK stream for this swapchain", rsub, g_fx.api.lastError());
             if (outRecordFailed) *outRecordFailed = true;
+            if (outSubmittedFailed) *outSubmittedFailed = true;
             if (outRecordStatus) *outRecordStatus = rsub;
             recordAccepted = false;
         }
     }
     if (outRecordAccepted) *outRecordAccepted = recordAccepted;
-    if (outRecordStatus) *outRecordStatus = rr;
     return true;
 }
 
@@ -3031,22 +3185,33 @@ static void fxWorkerMain(FxSwapchain* sc) {
         {
             std::unique_lock<std::mutex> wl(sc->workLock);
             sc->workCond.wait(wl, [&] { return sc->stop.load() || !sc->workQ.empty(); });
-            if (sc->stop.load() && sc->workQ.empty()) break;
+            if (sc->stop.load() && sc->workQ.empty()) {
+                sc->workerDone.store(true, std::memory_order_release);
+                break;
+            }
             job = sc->workQ.front(); sc->workQ.pop_front();
             sc->workDrainCond.notify_all();
         }
         const uint32_t curSlot = job->slot;
         bool fenceReady = false;
+        if (sc->streamBroken.load(std::memory_order_acquire)) job->skipFrayxel = true;
         FXDIAG("worker job slot=%u gen=%d fail=%d skip=%d", curSlot, job->genCount, (int)job->fail, (int)job->skipFrayxel);
         FXTRACE("worker job slot=%u gen=%d fail=%d skip=%d", curSlot, job->genCount, (int)job->fail, (int)job->skipFrayxel);
         if (!job->fail && job->skipFrayxel) {
-            // Frayxel 连续失败冷却期：不碰 SDK，只消费 appSem 并转发原图呈现信号量，保证应用帧正常呈现。
+            // Frayxel 失败冷却/stream 停用期：不碰 SDK，只消费 appSem 并转发原图呈现信号量，保证应用帧正常呈现。
             VkPipelineStageFlags st = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
             VkResult sr;
             { std::lock_guard<std::mutex> al(d->asyncLock);
               sr = fxSubmit2(d, d->asyncQueue, VK_NULL_HANDLE, &s.appSem[curSlot], &st, 1,
                              &s.presentSem[curSlot][0], 1, VK_NULL_HANDLE); }
-            if (sr != VK_SUCCESS) job->fail = true;
+            if (sr != VK_SUCCESS) {
+                FXLOG("skip-Frayxel fail-safe submit failed %d (slot=%u); presenter will wait appSem directly", (int)sr, curSlot);
+                job->presentSemValid = false;
+            } else {
+                job->presentSemValid = true;
+            }
+            job->fail = false;
+            job->useAcquireSemForGen = false;
             job->genCount = 0;
             job->usePhases = false;
             job->frayxelAccepted = false;
@@ -3055,24 +3220,21 @@ static void fxWorkerMain(FxSwapchain* sc) {
             FXTRACE("worker skip Frayxel slot=%u -> %d", curSlot, (int)sr);
         } else if (!job->fail) {
             // 生成帧图像 acquire 在 worker 线程执行（不再占用应用 present hook）：
-            // 应用线程提交后立即返回；若图像暂时不可用，worker 最多占用约一个应用帧间隔轮询，
-            // 拿不全时按实际拿到的数量降级（保持时间轴尾部的生成帧），避免阻塞渲染/输入线程。
+            // 整帧获取预算（钳制 2..33ms）按 1ms 片等待驱动释放图像；拿不全时降级，避免阻塞渲染/输入线程。
             if (job->genCount > 0) {
                 const int origGen = job->genCount;
                 const uint64_t acqBudgetNs = (uint64_t)std::clamp<double>(job->acqBudgetNs, 2'000'000.0, 33'000'000.0);
+                const auto acqStart = std::chrono::steady_clock::now();
                 int got = 0;
                 bool hardFail = false;
                 VkResult hardRes = VK_SUCCESS;
-                for (int j = got; j < origGen; ++j) {
-                    auto start = std::chrono::steady_clock::now();
+                for (int j = 0; j < origGen; ++j) {
                     bool ok = false;
                     for (;;) {
                         if (sc->stop.load(std::memory_order_acquire)) break;
                         const uint64_t elapsedNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - start).count();
+                            std::chrono::steady_clock::now() - acqStart).count();
                         if (elapsedNs >= acqBudgetNs) break;
-                        // 把剩余预算按最长 1ms 一片交给驱动等待，释放 wsiLock 让 presenter 有机会呈现并还图；
-                        // 不再 50us 自旋轮询，显著降低 CPU 唤醒与线程争用。
                         const uint64_t slice = std::min<uint64_t>(acqBudgetNs - elapsedNs, 1'000'000ull);
                         const auto callStart = std::chrono::steady_clock::now();
                         sc->wsiTake();
@@ -3088,7 +3250,6 @@ static void fxWorkerMain(FxSwapchain* sc) {
                             FXLOG("worker acquire gen %d failed %d", j, (int)ar);
                             break;
                         }
-                        // 个别驱动对 timeout 片立即返回 VK_TIMEOUT：补一个极短睡眠避免 worker 空转。
                         const uint64_t callNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - callStart).count();
                         if (callNs < 50'000ull)
@@ -3122,22 +3283,54 @@ static void fxWorkerMain(FxSwapchain* sc) {
             fenceReady = false;
             bool recordFailed = false;
             bool accepted = false;
+            bool submittedFailed = false;
+            uint64_t submitNs = 0;
             int recordStatus = FXRT_FAILED;
-            if (!fxRecordJob(sc, *job, job->genIndices, s.appSem[curSlot], &sr, &fenceReady, &recordFailed, &accepted, &recordStatus)) {
-                job->fail = true;
+            const bool recOk = fxRecordJob(sc, *job, job->genIndices, s.appSem[curSlot], &sr,
+                                           &fenceReady, &recordFailed, &accepted, &recordStatus,
+                                           &submittedFailed, &submitNs);
+            if (!recOk) {
                 job->frayxelAccepted = false;
-                VkPipelineStageFlags fst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-                VkResult fr;
+                const int gen = job->genCount;
+                // 失败兜底提交：必须消费 appSem 与已 acquire 的全部 genAcquireSem，并 signal presentSem[0..gen]；
+                // 生成图会被 presenter 作为原帧副本/旧内容呈现归还交换链，避免图像与信号量泄漏。
+                std::vector<VkSemaphore> waits;
+                std::vector<VkPipelineStageFlags> stages;
+                waits.reserve(1 + gen); stages.reserve(1 + gen);
+                waits.push_back(s.appSem[curSlot]); stages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                for (int j = 0; j < gen; ++j) {
+                    waits.push_back(s.genAcquireSem[curSlot][j]);
+                    stages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                }
+                VkSemaphore sig[FX_MAX_OUTPUTS + 1] = {};
+                for (int k = 0; k <= gen; ++k) sig[k] = s.presentSem[curSlot][k];
                 VkFence failFence = fenceReady ? s.fence[curSlot] : VK_NULL_HANDLE;
+                VkResult fr;
                 { std::lock_guard<std::mutex> al(d->asyncLock);
-                  fr = fxSubmit2(d, d->asyncQueue, VK_NULL_HANDLE, &s.appSem[curSlot], &fst, 1,
-                                 &s.presentSem[curSlot][0], 1, failFence); }
-                FXLOG("record failed; fail-safe submit %d (fence=%p)", (int)fr, (void*)failFence);
+                  fr = fxSubmit2(d, d->asyncQueue, VK_NULL_HANDLE, waits.data(), stages.data(),
+                                 (uint32_t)waits.size(), sig, (uint32_t)(gen + 1), failFence); }
+                if (fr == VK_SUCCESS) {
+                    job->fail = false;                 // 让 presenter 呈现 gen 个已 acquire 图（原内容副本）+ 原帧
+                    job->presentSemValid = true;
+                    job->useAcquireSemForGen = false;
+                    FXLOG("record failed; fail-safe submit OK (slot=%u gen=%d fence=%p)", curSlot, gen, (void*)failFence);
+                } else {
+                    FXLOG("record failed; fail-safe submit %d (slot=%u gen=%d fence=%p); presenter waits appSem/genAcquireSem directly",
+                          (int)fr, curSlot, gen, (void*)failFence);
+                    job->fail = false;
+                    job->presentSemValid = false;
+                    job->useAcquireSemForGen = (gen > 0);
+                }
                 ++failCount; successStreak = 0;
             } else {
                 job->frayxelAccepted = accepted;
                 if (recordFailed) {
                     ++failCount; successStreak = 0;
+                    if (submittedFailed || recordStatus == FXRT_DEVICE_LOST) {
+                        sc->streamBroken.store(true, std::memory_order_release);
+                        FXLOG("Frayxel stream disabled for this swapchain (%s, status=%d); skipping SDK until swapchain destroyed",
+                              submittedFailed ? "submitted failed" : "DEVICE_LOST", recordStatus);
+                    }
                 } else if (failCount > 0) {
                     ++successStreak;
                     if (successStreak >= 60) {
@@ -3145,39 +3338,43 @@ static void fxWorkerMain(FxSwapchain* sc) {
                         failCount = 0; successStreak = 0;
                     }
                 }
-                FXTRACE("worker record ok slot=%u gen=%d accepted=%d failed=%d failCount=%d", curSlot, job->genCount, (int)accepted, (int)recordFailed, failCount);
+                FXTRACE("worker record ok slot=%u gen=%d accepted=%d failed=%d failCount=%d",
+                        curSlot, job->genCount, (int)accepted, (int)recordFailed, failCount);
             }
-            const bool failedThisJob = recordFailed || (failCount > 0 && successStreak == 0);
+            const bool failedThisJob = recordFailed || !recOk || (failCount > 0 && successStreak == 0);
             if (failedThisJob) {
-                // 失败后立即清空 Frayxel 历史（下一帧自动预热）；短时间内累计 2 次失败则进入冷却跳过 SDK。
-                if (g_fx.api.reset) {
-                    int rr = g_fx.api.reset(s.stream);
+                const bool broken = sc->streamBroken.load(std::memory_order_acquire) ||
+                                    submittedFailed || recordStatus == FXRT_DEVICE_LOST;
+                if (!broken && g_fx.api.reset) {
+                    int rr;
+                    { std::lock_guard<std::mutex> sl(sc->sdkMutex); rr = g_fx.api.reset(s.stream); }
                     if (rr != FXRT_OK) FXLOG("Frayxel reset after failure returned %d: %s", rr, g_fx.api.lastError());
                 }
-                if (failCount >= 2) {
-                    const bool deviceLost = recordStatus == FXRT_DEVICE_LOST;
-                    const int cooldown = deviceLost ? 1000000 : 30;
-                    int prev = sc->suspendGenFrames.exchange(cooldown, std::memory_order_acq_rel);
+                if (broken) {
+                    // submitted 失败/DEVICE_LOST：stream 状态保留但不再调用，等交换链销毁时释放。
+                    failCount = 0; successStreak = 0;
+                } else if (failCount >= 2) {
+                    int prev = sc->suspendGenFrames.exchange(30, std::memory_order_acq_rel);
                     if (prev == 0)
-                        FXLOG("Frayxel record failures x%d (%s); %s generation cooldown", failCount,
-                              deviceLost ? "DEVICE_LOST" : g_fx.api.lastError(), deviceLost ? "session-long" : "30-frame");
+                        FXLOG("Frayxel record failures x%d (%s); 30-frame generation cooldown", failCount, g_fx.api.lastError());
                     failCount = 0; successStreak = 0;
                 }
             }
+            if (!job->fail && !job->skipFrayxel && fenceReady && job->frayxelAccepted && submitNs != 0 &&
+                (g_global->cfg.timing || g_global->cfg.gpuGovernor)) {
+                sc->gpuSlotSubmitNs[curSlot].store(submitNs, std::memory_order_relaxed);
+                sc->gpuSlotSeq[curSlot].fetch_add(1, std::memory_order_release);
+            }
         } else {
-            // acquire/录制前置失败：等 appSem 信号被消费，避免挂起（发空 submit 消费 appSem 并 signal 原图 sem）
-            // 该路径未经历本帧 fence reset，使用 VK_NULL_HANDLE 避免用已信号/在途 fence 重复提交
+            // acquire/录制前置失败（旧兜底分支）：等 appSem 信号被消费，避免挂起。
             VkPipelineStageFlags st = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
             VkResult sr;
             { std::lock_guard<std::mutex> al(d->asyncLock);
               sr = fxSubmit2(d, d->asyncQueue, VK_NULL_HANDLE, &s.appSem[curSlot], &st, 1,
                              &s.presentSem[curSlot][0], 1, VK_NULL_HANDLE); }
+            job->presentSemValid = (sr == VK_SUCCESS);
             if (sr == VK_SUCCESS) FXLOG("async fallback submitted (slot %u gen=%d fail)", curSlot, job->genCount);
-        }
-        if (!job->fail && !job->skipFrayxel && fenceReady &&
-            (g_global->cfg.timing || g_global->cfg.gpuGovernor)) {
-            sc->gpuSlotSubmitNs[curSlot].store((uint64_t)fxSteadyNs(), std::memory_order_relaxed);
-            sc->gpuSlotSeq[curSlot].fetch_add(1, std::memory_order_release);
+            else FXLOG("async fallback submit failed %d (slot %u); presenter waits appSem", (int)sr, curSlot);
         }
         {
             std::lock_guard<std::mutex> jl(sc->jobLock);
@@ -3191,11 +3388,15 @@ static void fxWorkerMain(FxSwapchain* sc) {
 static void fxPresenterRetire(FxSwapchain* sc, FxStream& s) {
     for (auto it = sc->retireQ.begin(); it != sc->retireQ.end(); ) {
         uint32_t slot = *it;
-        int ret = g_fx.api.retire(s.stream, slot);
+        int ret;
+        { std::lock_guard<std::mutex> sl(sc->sdkMutex); ret = g_fx.api.retire(s.stream, slot); }
         if (ret == FXRT_OK) {
-            if (g_global->cfg.timing) {
-                FxRtTiming tm{}; tm.structSize = sizeof(tm);
-                while (g_fx.api.pollTiming(s.stream, &tm) == FXRT_OK) {
+            if (g_global->cfg.timing && g_fx.api.pollTiming) {
+                for (;;) {
+                    FxRtTiming tm{}; tm.structSize = sizeof(tm);
+                    int pr;
+                    { std::lock_guard<std::mutex> sl(sc->sdkMutex); pr = g_fx.api.pollTiming(s.stream, &tm); }
+                    if (pr != FXRT_OK) break;
                     if (tm.validMask) {
                         { static std::atomic<uint64_t> tlog{0}; uint64_t tn = ++tlog; if (tn <= 2 || (tn % 240) == 0) FXLOG("timing flow=%.3fms fusion=%.3fms", tm.flowMs, tm.fusionMs); }
                         fxNoteTiming(sc, slot < FXRT_SLOT_COUNT ? sc->retireGen[slot] : 0, tm);
@@ -3205,12 +3406,14 @@ static void fxPresenterRetire(FxSwapchain* sc, FxStream& s) {
             FXDIAG("retire slot=%u OK", slot);
             std::lock_guard<std::mutex> jl(sc->jobLock);
             if (slot < FXRT_SLOT_COUNT) sc->slotBusy[slot] = false;
+            sc->retirePending.fetch_sub(1, std::memory_order_release);
             sc->drainCond.notify_all();
             it = sc->retireQ.erase(it);
         } else if (ret != FXRT_NOT_READY) {
             FXLOG("async retire returned %d", ret);
             std::lock_guard<std::mutex> jl(sc->jobLock);
             if (slot < FXRT_SLOT_COUNT) sc->slotBusy[slot] = false;
+            sc->retirePending.fetch_sub(1, std::memory_order_release);
             sc->drainCond.notify_all();
             it = sc->retireQ.erase(it);
         } else {
@@ -3282,7 +3485,7 @@ static double fxSyncWaitUntil(FxSwapchain* sc, double dueNs) {
 
 static int fxDisplayHz(const FxSwapchain* sc) {
     if (g_global->cfg.displayHz > 0) return g_global->cfg.displayHz;
-    if (g_global->cfg.displayHzAuto) return sc->autoDisplayHz;
+    if (g_global->cfg.displayHzAuto) return sc->autoDisplayHz.load(std::memory_order_relaxed);
     return 0;
 }
 
@@ -3333,13 +3536,13 @@ static void fxPollPresentFences(FxSwapchain* sc, FxDevice* d) {
         // 迟滞稳定：只在估算稳定落入某个标准刷新率时切换，并且候选需连续出现 8 个样本才提交，
         // 避免 auto 在 48/50/60/72/75 等值间来回抖动导致 deadline/动态 FIFO 行为反复切换。
         if (best > 0 && bestDiff <= std::max(2.0, est * 0.025)) {
-            if (best == sc->autoDisplayHz) {
+            if (best == sc->autoDisplayHz.load(std::memory_order_relaxed)) {
                 sc->candidateDisplayHz = 0;
                 sc->candidateDisplaySamples = 0;
             } else if (best == sc->candidateDisplayHz) {
                 sc->candidateDisplaySamples++;
                 if (sc->candidateDisplaySamples >= 8) {
-                    sc->autoDisplayHz = best;
+                    sc->autoDisplayHz.store(best, std::memory_order_relaxed);
                     sc->candidateDisplayHz = 0;
                     sc->candidateDisplaySamples = 0;
                     FXLOG("auto display estimate: %.2f ms -> %d Hz", sc->measuredDisplayNs / 1e6, best);
@@ -3389,7 +3592,7 @@ static void fxPresentGenItem(FxSwapchain* sc, FxStream& s, const FxSwapchain::Jo
     pi.pImageIndices = &idx;
     const bool appHasOwnId = job.appPresentId1Valid || job.appPresentId2Valid;
                 idx = job.genIndices[j];
-                VkSemaphore ws = s.presentSem[curSlot][j];
+                VkSemaphore ws = job.useAcquireSemForGen ? s.genAcquireSem[curSlot][j] : s.presentSem[curSlot][j];
                 pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &ws;
                 VkPresentInfoKHR genPi = pi;
                 VkPresentId2KHR pid{};
@@ -3471,7 +3674,7 @@ static void fxPresentRealItem(FxSwapchain* sc, FxStream& s, const FxSwapchain::J
     uint32_t idx = 0;
     pi.pImageIndices = &idx;
             idx = job.realIndex;
-            VkSemaphore ws = s.presentSem[curSlot][job.fail ? 0 : job.genCount];
+            VkSemaphore ws = job.presentSemValid ? s.presentSem[curSlot][job.fail ? 0 : job.genCount] : s.appSem[curSlot];
             pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &ws;
             VkPresentInfoKHR realPi = pi;
             VkPresentId2KHR pid{};
@@ -3655,7 +3858,7 @@ static void fxPresenterMain(FxSwapchain* sc) {
                     it.timed = timed;
                     pending.push_back(std::move(it));
                 };
-                if (!job->fail && job->genCount > 0) {
+                if (!job->fail && job->genCount > 0 && (job->presentSemValid || job->useAcquireSemForGen)) {
                     for (int j = 0; j < job->genCount; ++j) {
                         if (timedJob) {
                             addItem(j, false, sc->presentDueNextNs, true);
@@ -3683,7 +3886,9 @@ static void fxPresenterMain(FxSwapchain* sc) {
             fxSetPendingDepth(sc, 0);
             std::unique_lock<std::mutex> jl(sc->jobLock);
             if (sc->jobs.empty()) {
-                if (sc->stop.load() && sc->retireQ.empty()) break;
+                // 必须等 worker 真正退出后再结束：worker 可能已从 workQ 取出作业、尚未 push 到 jobs；
+                // 仅按 jobs.empty() 退出会丢弃该作业、泄漏已 acquire 图像与未 retire 槽。
+                if (sc->stop.load() && sc->retireQ.empty() && sc->workerDone.load(std::memory_order_acquire)) break;
                 if (sc->stop.load()) {
                     jl.unlock();
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -3754,13 +3959,12 @@ static void fxPresenterMain(FxSwapchain* sc) {
             }
             const uint32_t curSlot = item.job->slot;
             FXDIAG("presenter job done slot=%u gen=%d fail=%d accepted=%d", curSlot, item.job->genCount, (int)item.job->fail, (int)item.job->frayxelAccepted);
-            // 该 slot 即将释放并可能被 worker 复用/重置 fence：消费当前 seq，避免下一轮 poll 碰到复用后的 fence。
-            gpuPolledSeq[curSlot] = sc->gpuSlotSeq[curSlot].load(std::memory_order_acquire);
             {
                 std::lock_guard<std::mutex> jl(sc->jobLock);
                 if (item.job->frayxelAccepted) {
                     sc->retireGen[curSlot] = item.job->fail ? 0 : item.job->genCount;
                     sc->retireQ.push_back(curSlot);
+                    sc->retirePending.fetch_add(1, std::memory_order_release);
                 } else {
                     // 未向 SDK submitted（record 被拒、冷却跳过、失败回退）的 slot 不调用 retire，
                     // 直接释放 slotBusy；命令缓冲 fence 由该 slot 下一次 worker 录制前 wait/reset。
@@ -3780,6 +3984,11 @@ static void fxPresenterMain(FxSwapchain* sc) {
 static void fxStartThreads(FxSwapchain* sc) {
     if (sc->threadsStarted) return;
     sc->stop.store(false);
+    sc->workerDone.store(false, std::memory_order_release);
+    for (uint32_t i = 0; i < FXRT_SLOT_COUNT; ++i) {
+        sc->gpuSlotSeq[i].store(0, std::memory_order_release);
+        sc->gpuSlotSubmitNs[i].store(0, std::memory_order_relaxed);
+    }
     sc->presenter = std::thread(fxPresenterMain, sc);
     sc->worker = std::thread(fxWorkerMain, sc);
     sc->threadsStarted = true;
@@ -3806,6 +4015,7 @@ static void fxStopThreads(FxSwapchain* sc) {
         std::lock_guard<std::mutex> jl(sc->jobLock);
         sc->jobs.clear();
         sc->retireQ.clear();
+        sc->retirePending.store(0, std::memory_order_release);
         sc->inFlight = 0;
         sc->inFlightCost = 0;
         for (int i = 0; i < FXRT_SLOT_COUNT; ++i) sc->slotBusy[i] = false;
@@ -3820,6 +4030,11 @@ static void fxStopThreads(FxSwapchain* sc) {
     sc->slotPressure.store(false, std::memory_order_relaxed);
     sc->syncDueInit = false;
     sc->syncDueNextNs = 0.0;
+    for (uint32_t i = 0; i < FXRT_SLOT_COUNT; ++i) {
+        sc->gpuSlotSeq[i].store(0, std::memory_order_release);
+        sc->gpuSlotSubmitNs[i].store(0, std::memory_order_relaxed);
+    }
+    sc->workerDone.store(false, std::memory_order_release);
     fxFlushStatsWrite();
     sc->threadsStarted = false;
     FXLOG("async threads stopped");
@@ -3848,6 +4063,16 @@ static void fxFpsWindow(FxSwapchain* sc, double appFps, double outFps, const FxL
                   lm.queueDepth, lm.queueDepthMax, lm.hookBlockMs, lm.latencyMs,
                   (unsigned long long)lm.lateSlots, (unsigned long long)lm.overdue,
                   (unsigned long long)lm.lateCuts);
+        return;
+    }
+    bool minBlocked = false;
+    { std::lock_guard<std::mutex> pl(sc->phaseMtx); minBlocked = sc->minFpsBlocked; }
+    if (minBlocked) {
+        // MIN_FPS 暂停期间 app 帧率 = 输出帧率，不能驱动旧爬山控制器（否则会误判输出不足、锁死错误 G）。
+        g_global->fpsMeasuring = false;
+        if (cfg.fpsDebug)
+            FXLOG("fpswin app=%.1f out=%.1f target=%d minfps=paused (skip legacy controller)",
+                  appFps, outFps, cfg.fpsTarget);
         return;
     }
     if (!g_global->fpsInit) {
@@ -3922,8 +4147,12 @@ static void fxUpdateStats(FxSwapchain* sc, int genCount) {
         g_global->statApp = 0; g_global->statOut = 0; g_global->statLast = now;
         g_global->statAppFps = appFps; g_global->statOutFps = outFps;
         const char* sf = g_global->cfg.statsFile.c_str();
-        if (sc->threadsStarted) fxQueueStatsWrite(sf, appFps, outFps, avgMult, lm);
-        else fxWriteStats(sf, appFps, outFps, avgMult, true, &lm);
+        const bool activeNow = sc->active && sc->stream.valid &&
+                               !sc->streamBroken.load(std::memory_order_acquire) &&
+                               !sc->syncStreamBroken.load(std::memory_order_acquire) &&
+                               sc->suspendGenFrames.load(std::memory_order_acquire) == 0;
+        if (sc->threadsStarted) fxQueueStatsWrite(sf, appFps, outFps, avgMult, activeNow, lm);
+        else fxWriteStats(sf, appFps, outFps, avgMult, activeNow, &lm);
     }
 }
 
@@ -3942,6 +4171,45 @@ static void fxSetPresentQueryCount(const VkPresentInfoKHR* info, uint32_t report
 }
 // 异步 presenter 无法保存应用 present pNext 中任意未知结构的调用期指针；遇到未知 sType 时
 // 必须停止异步路径并回退到同步内联 present（保留应用原始链），而不是静默丢弃扩展数据。
+// 同步路径：轮询 retrieve timing（调用者不持有 sdkMutex；内部逐次加锁）
+static void fxSyncPollTiming(FxSwapchain* sc, FxStream& s, uint32_t slot, int genCount) {
+    if (!sc || !g_global->cfg.timing || !g_fx.api.pollTiming) return;
+    for (;;) {
+        FxRtTiming tm{}; tm.structSize = sizeof(tm);
+        int pr;
+        { std::lock_guard<std::mutex> sl(sc->sdkMutex); pr = g_fx.api.pollTiming(s.stream, &tm); }
+        if (pr != FXRT_OK) break;
+        if (tm.validMask) {
+            { static std::atomic<uint64_t> tlog{0}; uint64_t tn = ++tlog;
+              if (tn <= 2 || (tn % 240) == 0) FXLOG("timing flow=%.3fms fusion=%.3fms (sync slot=%u)", tm.flowMs, tm.fusionMs, slot); }
+            fxNoteTiming(sc, genCount, tm);
+        }
+    }
+}
+
+// 同步路径：只有 submitted 成功且 retire 返回 OK 后才能清理 pending；NOT_READY 保留到下次复用/轮询。
+// 返回 false 表示仍 NOT_READY（调用者不得复用该 slot / fence）。
+static bool fxSyncRetireSlot(FxSwapchain* sc, FxStream& s, uint32_t slot) {
+    if (!sc || slot >= FXRT_SLOT_COUNT || !sc->syncPendingRetire[slot]) return true;
+    int ret;
+    { std::lock_guard<std::mutex> sl(sc->sdkMutex); ret = g_fx.api.retire ? g_fx.api.retire(s.stream, slot) : FXRT_OK; }
+    if (ret == FXRT_OK) {
+        int gen = sc->syncRetireGen[slot];
+        sc->syncPendingRetire[slot] = false;
+        sc->syncRetireGen[slot] = 0;
+        FXDIAG("sync retire slot=%u OK gen=%d", slot, gen);
+        fxSyncPollTiming(sc, s, slot, gen);
+        return true;
+    }
+    if (ret != FXRT_NOT_READY) {
+        FXLOG("sync retire slot=%u returned %d; dropping pending", slot, ret);
+        sc->syncPendingRetire[slot] = false;
+        sc->syncRetireGen[slot] = 0;
+        return true;
+    }
+    return false;
+}
+
 static bool fxPresentChainAsyncSupported(const VkPresentInfoKHR* info, uint32_t* outBadType) {
     const void* p = info ? info->pNext : nullptr;
     for (int depth = 0; p && depth < 64; ++depth) {
@@ -3953,10 +4221,25 @@ static bool fxPresentChainAsyncSupported(const VkPresentInfoKHR* info, uint32_t*
             case VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR:
             case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR:
             case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR:
-            case VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT:
-            case VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR: // 仅损坏区域提示；生成帧覆盖整帧，按 afmf-linux 忽略
+            case VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT: {
+                // 我们只深拷贝 pTimingInfos[0] 且清空其 pNext；嵌套扩展无法安全异步转发 -> 回退同步原链。
+                auto* pt = static_cast<const VkPresentTimingsInfoEXT*>(p);
+                bool nestedUnknown = false;
+                if (pt && pt->pTimingInfos) {
+                    for (uint32_t i = 0; i < pt->swapchainCount; ++i) {
+                        if (pt->pTimingInfos[i].pNext) {
+                            nestedUnknown = true;
+                            if (outBadType) *outBadType = *reinterpret_cast<const uint32_t*>(pt->pTimingInfos[i].pNext);
+                            break;
+                        }
+                    }
+                }
+                if (nestedUnknown) return false;
                 known = true;
                 break;
+            }
+            // PRESENT_REGIONS_KHR 等按未知处理：停止异步并回退同步内联 present，保留应用原始 pNext 链。
+
             default:
                 break;
         }
@@ -4036,7 +4319,10 @@ static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* in
         genCount = fp.genCount; rate = fp.rate; outMask = fp.outMask; usePhases = fp.usePhases;
         std::memcpy(phaseTimes, fp.times, sizeof(phaseTimes));
         int sf = sc->suspendGenFrames.load(std::memory_order_acquire);
-        if (sf > 0) {
+        if (sc->syncStreamBroken.load(std::memory_order_acquire)) {
+            syncCooldown = true;
+            genCount = 0; rate = 2; outMask = 0; usePhases = false;
+        } else if (sf > 0) {
             syncCooldown = true;
             int nf = sf - 1;
             if (nf <= 0) {
@@ -4055,10 +4341,12 @@ static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* in
         //   - 目标 FPS 相位模式：按目标周期逐帧排列；
         //   - 固定倍率模式：按应用帧间隔 / (genCount+1) 逐帧排列。
         if (!syncFifo && g_global->cfg.pacing && genCount > 0) {
-            if (usePhases && g_global->cfg.fpsTarget > 0 && dh > 0 && dh % g_global->cfg.fpsTarget == 0) {
+            // 与异步路径一致：非 FIFO 目标 FPS 模式一律由层按目标周期节拍呈现（不依赖是否启用 PHASES/displayHz 是否已知），
+            // 否则 MAILBOX/IMMEDIATE 下生成帧会 burst 提交被覆盖。
+            if (g_global->cfg.fpsTarget > 0) {
                 syncDeadline = true;
                 syncTargetNs = 1e9 / (double)g_global->cfg.fpsTarget;
-            } else if (g_global->cfg.fpsTarget <= 0 && sc->intervalNs > 0.0) {
+            } else if (sc->intervalNs > 0.0) {
                 syncDeadline = true;
                 syncTargetNs = std::clamp(sc->intervalNs / (double)(genCount + 1), 500'000.0, 40'000'000.0);
             }
@@ -4126,6 +4414,9 @@ static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* in
     // waitSemaphores 与各 genAcquireSem，signal presentSem[slot][0..genCount]）→ 逐张 present 生成帧，
     // 最后 present 原图。presentSem 的消费由同一 queue 上的提交顺序与 present wait 保证。
     VkResult acqRes = VK_SUCCESS;
+    // 先回收其他已完成槽的挂起 retire（非阻塞；NOT_READY 留待复用前）
+    for (uint32_t i = 0; i < FXRT_SLOT_COUNT; ++i)
+        if (i != curSlot && sc->syncPendingRetire[i]) (void)fxSyncRetireSlot(sc, s, i);
     // 先确保上一帧该 slot 的 fence 完成；超时不能复用其 command pool/fence
     auto fw0 = std::chrono::steady_clock::now();
     VkResult wf = d->waitForFences(d->device, 1, &s.fence[curSlot], VK_TRUE, 2'000'000'000ull);
@@ -4133,6 +4424,11 @@ static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* in
     if (fwNs > 1'000'000.0) hookBlockNs += fwNs;
     if (wf != VK_SUCCESS) {
         FXLOG("sync wait fence failed %d; passthrough", (int)wf);
+        return syncEarlyPassthrough();
+    }
+    // fence 已 signaled：回收该 slot 上一帧的 Frayxel 槽（同时可取回 timing）。未 OK 前不得复用 fence/slot。
+    if (sc->syncPendingRetire[curSlot] && !fxSyncRetireSlot(sc, s, curSlot)) {
+        FXLOG("sync slot %u retire still NOT_READY after fence signaled; passthrough", curSlot);
         return syncEarlyPassthrough();
     }
     // 录制命令（上一帧该 slot 已通过 fence 完成，可安全重置 pool / 开始录制）
@@ -4151,10 +4447,30 @@ static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* in
     localAcq.resize(genCount, VK_NULL_HANDLE);
     if (genCount > 0) {
         int acquired = 0;
-        auto acq0 = std::chrono::steady_clock::now();
+        const auto acq0 = std::chrono::steady_clock::now();
+        // 整帧获取预算（最多约一个应用帧间隔，钳制 2..33ms）：不得无限阻塞应用 present 线程；
+        // 预算内拿不全则按已 acquire 数量降级，0 张则透传原帧。
+        const uint64_t acqBudgetNs = (uint64_t)std::clamp<double>(sc->intervalNs > 0.0 ? sc->intervalNs : 6'000'000.0, 2'000'000.0, 33'000'000.0);
         for (int j = 0; j < genCount; ++j) {
             localAcq[j] = s.genAcquireSem[curSlot][j];
-            acqRes = d->acquireNextImage(d->device, sc->sc, UINT64_MAX, localAcq[j], VK_NULL_HANDLE, &genIndices[j]);
+            acqRes = VK_TIMEOUT;
+            bool needSem = true;
+            for (;;) {
+                const uint64_t elapsedNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - acq0).count();
+                if (elapsedNs >= acqBudgetNs) break;
+                const uint64_t slice = std::min<uint64_t>(acqBudgetNs - elapsedNs, 1'000'000ull);
+                const auto callStart = std::chrono::steady_clock::now();
+                acqRes = d->acquireNextImage(d->device, sc->sc, slice, localAcq[j], VK_NULL_HANDLE, &genIndices[j]);
+                needSem = false; // 超时/失败时不消费 semaphore；成功时 acquire 已使用它
+                if (acqRes == VK_SUCCESS || acqRes == VK_SUBOPTIMAL_KHR) break;
+                if (acqRes != VK_TIMEOUT && acqRes != VK_NOT_READY) break;
+                const uint64_t callNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - callStart).count();
+                if (callNs < 50'000ull)
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            if (needSem) acqRes = VK_TIMEOUT;
             FXTRACE("acquire gen %d -> res=%d idx=%u", j, (int)acqRes, genIndices[j]);
             if (acqRes != VK_SUCCESS && acqRes != VK_SUBOPTIMAL_KHR) break;
             ++acquired;
@@ -4163,11 +4479,11 @@ static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* in
         if (acqNs > 1'000'000.0) hookBlockNs += acqNs;
         if (acquired == 0) {
             if (d->endCommandBuffer) d->endCommandBuffer(cmd);
-            FXLOG("sync acquire 0 images (image availability); passthrough");
+            FXLOG("sync acquire 0 images (image availability, res=%d); passthrough", (int)acqRes);
             return syncEarlyPassthrough();
         }
         if (acquired < genCount) {
-            FXLOG("sync acquire reduced generation %d -> %d (image availability)", genCount, acquired);
+            FXLOG("sync acquire reduced generation %d -> %d (image availability, res=%d)", genCount, acquired, (int)acqRes);
             if (usePhases) for (int i = 0; i < acquired; ++i) phaseTimes[i] = phaseTimes[i + (genCount - acquired)];
             genCount = acquired;
             rate = genCount + 1;
@@ -4187,9 +4503,10 @@ static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* in
 
     // a. 输入：appImage 从 PRESENT_SRC 转 SHADER_READ_ONLY（或旧路径 copy 到 current）
     if (directIn) {
+        // 失败回退会在 TRANSFER 阶段读取 appImage，因此目标阶段/访问必须同时覆盖 COMPUTE 与 TRANSFER。
         fxImgBarrier(d, cmd, appImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
-            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
     } else {
         fxImgBarrier(d, cmd, appImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
@@ -4224,7 +4541,9 @@ static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* in
         for (int j = 0; j < genCount; ++j) {
             VkImage dst = sc->images[genIndices[j]];
             fxImgBarrier(d, cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-                0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                0, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
         }
     } else {
         for (int j = 0; j < genCount; ++j) {
@@ -4256,7 +4575,7 @@ static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* in
         for (int i = 0; i < genCount && i < FX_MAX_OUTPUTS; ++i) ph.times[i] = phaseTimes[i];
         in.multiplier = 0;
         in.outputMask = 0;
-        rr = g_fx.recordPhases(s.stream, &in, &ph, &res);
+        { std::lock_guard<std::mutex> sl(sc->sdkMutex); rr = g_fx.recordPhases(s.stream, &in, &ph, &res); }
         static std::atomic<uint64_t> pcnts{0};
         uint64_t n = ++pcnts;
         if (n <= 2 || (n % 240) == 0)
@@ -4269,7 +4588,8 @@ static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* in
     bool recordAccepted = (rr == FXRT_OK || rr == FXRT_WARMUP || rr == FXRT_HISTORY_ONLY);
     auto cancelSyncRecord = [&]() {
         if (recordAccepted && g_fx.api.cancel) {
-            int cr = g_fx.api.cancel(s.stream, curSlot);
+            int cr;
+            { std::lock_guard<std::mutex> sl(sc->sdkMutex); cr = g_fx.api.cancel(s.stream, curSlot); }
             if (cr != FXRT_OK) FXLOG("frayxel sync cancel failed %d: %s", cr, g_fx.api.lastError());
         }
         recordAccepted = false;
@@ -4278,18 +4598,22 @@ static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* in
         FXLOG("frayxel %s failed %d: %s", usePhases ? "recordPhases" : "record", rr, g_fx.api.lastError());
         genOk = false;
         sc->syncFailCount++; sc->syncSuccessStreak = 0;
-        if (g_fx.api.reset) {
-            int r2 = g_fx.api.reset(s.stream);
-            if (r2 != FXRT_OK) FXLOG("Frayxel reset after failure returned %d: %s", r2, g_fx.api.lastError());
-        }
-        if (sc->syncFailCount >= 2) {
-            const bool deviceLost = rr == FXRT_DEVICE_LOST;
-            const int cooldown = deviceLost ? 1000000 : 30;
-            int prev = sc->suspendGenFrames.exchange(cooldown, std::memory_order_acq_rel);
-            if (prev == 0)
-                FXLOG("Frayxel record failures x%d (%s); %s generation cooldown", sc->syncFailCount,
-                      deviceLost ? "DEVICE_LOST" : g_fx.api.lastError(), deviceLost ? "session-long" : "30-frame");
+        if (rr == FXRT_DEVICE_LOST) {
+            sc->syncStreamBroken.store(true, std::memory_order_release);
+            FXLOG("Frayxel DEVICE_LOST; disabling generation for this swapchain for the rest of its lifetime");
             sc->syncFailCount = 0; sc->syncSuccessStreak = 0;
+        } else {
+            if (g_fx.api.reset) {
+                int r2;
+                { std::lock_guard<std::mutex> sl(sc->sdkMutex); r2 = g_fx.api.reset(s.stream); }
+                if (r2 != FXRT_OK) FXLOG("Frayxel reset after failure returned %d: %s", r2, g_fx.api.lastError());
+            }
+            if (sc->syncFailCount >= 2) {
+                int prev = sc->suspendGenFrames.exchange(30, std::memory_order_acq_rel);
+                if (prev == 0)
+                    FXLOG("Frayxel record failures x%d (%s); 30-frame generation cooldown", sc->syncFailCount, g_fx.api.lastError());
+                sc->syncFailCount = 0; sc->syncSuccessStreak = 0;
+            }
         }
     } else if (recordAccepted && sc->syncFailCount > 0) {
         if (++sc->syncSuccessStreak >= 60) {
@@ -4425,16 +4749,17 @@ static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* in
         return submitRes;
     }
     if (recordAccepted) {
-        int sr = g_fx.api.submitted(s.stream, curSlot, s.fence[curSlot]);
-        if (sr != FXRT_OK) {
-            FXLOG("frayxel submitted failed %d: %s", sr, g_fx.api.lastError());
+        int sr;
+        { std::lock_guard<std::mutex> sl(sc->sdkMutex); sr = g_fx.api.submitted(s.stream, curSlot, s.fence[curSlot]); }
+        if (sr == FXRT_OK) {
+            sc->syncPendingRetire[curSlot] = true;
+            sc->syncRetireGen[curSlot] = genCount;
+        } else {
+            // 契约：禁止把 submitted 确认失败当作未执行；不得 reset/cancel 已提交命令，也不得在损坏的 stream 上继续 record。
+            FXLOG("frayxel sync submitted failed %d: %s; disabling generation for this swapchain (stream state preserved)", sr, g_fx.api.lastError());
+            recordAccepted = false;
             sc->syncFailCount++; sc->syncSuccessStreak = 0;
-            if (g_fx.api.reset) (void)g_fx.api.reset(s.stream);
-            if (sc->syncFailCount >= 2) {
-                int prev = sc->suspendGenFrames.exchange(30, std::memory_order_acq_rel);
-                if (prev == 0) FXLOG("Frayxel record failures x%d; 30-frame generation cooldown", sc->syncFailCount);
-                sc->syncFailCount = 0; sc->syncSuccessStreak = 0;
-            }
+            sc->syncStreamBroken.store(true, std::memory_order_release);
         }
     } else {
         FXTRACE("sync record not accepted; skipping submitted/retire");
@@ -4515,19 +4840,11 @@ static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* in
         if (info->pResults) for (uint32_t i = 0; i < info->swapchainCount; ++i) info->pResults[i] = lastRes;
     }
 
-    // h. 非阻塞 retire
-    int ret = g_fx.api.retire(s.stream, curSlot);
-    if (ret == FXRT_OK) {
-        FxRtTiming tm{}; tm.structSize = sizeof(tm);
-        while (g_fx.api.pollTiming(s.stream, &tm) == FXRT_OK) {
-            if (tm.validMask) {
-                { static std::atomic<uint64_t> tlog{0}; uint64_t tn = ++tlog; if (tn <= 2 || (tn % 240) == 0) FXLOG("timing flow=%.3fms fusion=%.3fms", tm.flowMs, tm.fusionMs); }
-                fxNoteTiming(sc, genCount, tm);
-            }
-        }
-    } else if (ret != FXRT_NOT_READY) {
-        FXLOG("retire returned %d", ret);
-    }
+    // h. 非阻塞 retire：present 返回时 fence 通常尚未 signal，NOT_READY 保留到下次槽复用前重试；
+    //    不再对未 submitted 的帧调用 retire。
+    if (sc->syncPendingRetire[curSlot]) (void)fxSyncRetireSlot(sc, s, curSlot);
+    for (uint32_t i = 0; i < FXRT_SLOT_COUNT; ++i)
+        if (i != curSlot && sc->syncPendingRetire[i]) (void)fxSyncRetireSlot(sc, s, i);
 
     fxNoteHookMetrics(sc, hookBlockNs);
     fxUpdateStats(sc, genCount);
@@ -4611,7 +4928,10 @@ static VkResult myQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
         std::memcpy(phaseTimes, fp.times, sizeof(phaseTimes));
     }
     bool cooldown = false;
-    {
+    if (sc->streamBroken.load(std::memory_order_acquire)) {
+        cooldown = true;
+        genCount = 0; rate = 2; outMask = 0; usePhases = false;
+    } else {
         int sf = sc->suspendGenFrames.load(std::memory_order_acquire);
         if (sf > 0) {
             cooldown = true;
@@ -4973,7 +5293,8 @@ static void fxDrainSwapchainsForDevice(FxDevice* d, bool stopThreads) {
             std::unique_lock<std::mutex> jl(sc->jobLock);
             sc->drainCond.wait(jl, [&] {
                 std::lock_guard<std::mutex> wl(sc->workLock);
-                return sc->inFlight == 0 && sc->jobs.empty() && sc->workQ.empty();
+                return sc->inFlight == 0 && sc->jobs.empty() && sc->workQ.empty() &&
+                       sc->retirePending.load(std::memory_order_acquire) == 0;
             });
         }
     }
@@ -4995,8 +5316,13 @@ static VkResult myQueueWaitIdle(VkQueue queue) {
     FxDevice* d = fxLookupQueueDevice(queue);
     if (!d) return VK_ERROR_INITIALIZATION_FAILED;
     fxDrainSwapchainsForDevice(d, false);
-    if (d->queueWaitIdle) return d->queueWaitIdle(queue);
-    return VK_SUCCESS;
+    VkResult r = d->queueWaitIdle ? d->queueWaitIdle(queue) : VK_SUCCESS;
+    // 层在 asyncQueue 上的提交也必须完成/回收，vkQueueWaitIdle 才算真正 idle。
+    if (d->queueWaitIdle && d->asyncQueue && d->asyncQueue != queue) {
+        std::lock_guard<std::mutex> al(d->asyncLock);
+        d->queueWaitIdle(d->asyncQueue);
+    }
+    return r;
 }
 
 static VkResult myAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t* pImageIndex) {
@@ -5036,7 +5362,36 @@ static VkResult myAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain,
 
 static VkResult myAcquireNextImage2KHR(VkDevice device, const VkAcquireNextImageInfoKHR* pAcquireInfo, uint32_t* pImageIndex) {
     if (!pAcquireInfo) return VK_ERROR_INITIALIZATION_FAILED;
-    return myAcquireNextImageKHR(device, pAcquireInfo->swapchain, pAcquireInfo->timeout, pAcquireInfo->semaphore, pAcquireInfo->fence, pImageIndex);
+    FxDevice* d = nullptr;
+    FxSwapchain* sc = nullptr;
+    {
+        std::shared_lock<std::shared_mutex> lock(g_global->mutex);
+        auto it = g_global->devices.find(device);
+        if (it != g_global->devices.end()) d = it->second;
+        auto it2 = g_global->swapchains.find(pAcquireInfo->swapchain);
+        if (it2 != g_global->swapchains.end()) sc = it2->second;
+    }
+    if (!d || !d->acquireNextImage2) {
+        // 旧驱动/旧 header 无 vkAcquireNextImage2KHR 时退回普通路径（保留 timeout/semaphore/fence）。
+        return myAcquireNextImageKHR(device, pAcquireInfo->swapchain, pAcquireInfo->timeout,
+                                     pAcquireInfo->semaphore, pAcquireInfo->fence, pImageIndex);
+    }
+    if (!sc || !sc->async || !sc->threadsStarted) {
+        return d->acquireNextImage2(device, pAcquireInfo, pImageIndex);
+    }
+    VkAcquireNextImageInfoKHR ai = *pAcquireInfo;
+    uint64_t left = ai.timeout;
+    for (;;) {
+        const uint64_t slice = (left == UINT64_MAX) ? 1'000'000ull : std::min<uint64_t>(left, 1'000'000ull);
+        ai.timeout = slice;
+        sc->wsiTake();
+        VkResult r = d->acquireNextImage2(device, &ai, pImageIndex);
+        sc->wsiGive();
+        if (r != VK_TIMEOUT && r != VK_NOT_READY) return r;
+        if (left == UINT64_MAX) continue;
+        if (left <= slice) return r;
+        left -= slice;
+    }
 }
 
 static VkResult myGetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR swapchain, uint32_t* pSwapchainImageCount, VkImage* pSwapchainImages) {
