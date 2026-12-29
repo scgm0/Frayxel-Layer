@@ -572,6 +572,8 @@ struct FxSwapchain {
     std::deque<uint32_t> retireQ;     // 由 presenter 线程独占访问：待 retire 的 slot
     int retireGen[FXRT_SLOT_COUNT]{}; // 由 presenter 线程独占访问：对应 retireQ 的帧 job.genCount
     std::atomic<int> suspendGenFrames{0};        // Frayxel record 连续失败后暂停生成帧数（hook 递减）
+    int syncFailCount = 0;                       // 同步路径 record 失败累计（sc->mtx 保护）
+    int syncSuccessStreak = 0;                   // 同步路径连续成功数（60 次清零失败累计）
     // GPU fence 延迟测量（worker 写 submitNs/递增 seq；presenter 轮询 fence 并更新 EMA/governor）
     std::atomic<uint64_t> gpuSlotSubmitNs[FXRT_SLOT_COUNT]{};
     std::atomic<uint64_t> gpuSlotSeq[FXRT_SLOT_COUNT]{};
@@ -4026,12 +4028,25 @@ static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* in
     float phaseTimes[FX_MAX_OUTPUTS]{};
     bool syncDeadline = false;
     double syncTargetNs = 0.0;
+    bool syncCooldown = false;
     if (sc->active && sc->stream.valid && maxMult >= 2) {
         fxUpdateSourceInterval(sc, nowT);
         FxFramePlan fp = fxPlanFrame(sc, nowT);
         fxApplyGpuGovernor(sc, fp);
         genCount = fp.genCount; rate = fp.rate; outMask = fp.outMask; usePhases = fp.usePhases;
         std::memcpy(phaseTimes, fp.times, sizeof(phaseTimes));
+        int sf = sc->suspendGenFrames.load(std::memory_order_acquire);
+        if (sf > 0) {
+            syncCooldown = true;
+            int nf = sf - 1;
+            if (nf <= 0) {
+                sc->suspendGenFrames.store(0, std::memory_order_release);
+                FXLOG("Frayxel failure cooldown finished; resuming generation");
+            } else {
+                sc->suspendGenFrames.store(nf, std::memory_order_release);
+            }
+            genCount = 0; rate = 2; outMask = 0; usePhases = false;
+        }
         const bool syncFifo = (sc->usedPresentMode == VK_PRESENT_MODE_FIFO_KHR ||
                                sc->usedPresentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR ||
                                sc->usedPresentMode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR);
@@ -4104,6 +4119,7 @@ static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* in
         fxUpdateStats(sc, 0);
         return d->presentKHR(queue, info);
     };
+    if (syncCooldown) return syncEarlyPassthrough();
 
     // 同步路径流程：acquire 生成帧目标图（每图一个 genAcquireSem）→ 录制（应用输出拷贝/直连输入 +
     // Frayxel record/recordPhases + 输出拷贝/布局转换）→ 在应用同一 queue 提交一次（等待应用
@@ -4261,6 +4277,25 @@ static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* in
     if (rr != FXRT_OK && rr != FXRT_WARMUP && rr != FXRT_HISTORY_ONLY) {
         FXLOG("frayxel %s failed %d: %s", usePhases ? "recordPhases" : "record", rr, g_fx.api.lastError());
         genOk = false;
+        sc->syncFailCount++; sc->syncSuccessStreak = 0;
+        if (g_fx.api.reset) {
+            int r2 = g_fx.api.reset(s.stream);
+            if (r2 != FXRT_OK) FXLOG("Frayxel reset after failure returned %d: %s", r2, g_fx.api.lastError());
+        }
+        if (sc->syncFailCount >= 2) {
+            const bool deviceLost = rr == FXRT_DEVICE_LOST;
+            const int cooldown = deviceLost ? 1000000 : 30;
+            int prev = sc->suspendGenFrames.exchange(cooldown, std::memory_order_acq_rel);
+            if (prev == 0)
+                FXLOG("Frayxel record failures x%d (%s); %s generation cooldown", sc->syncFailCount,
+                      deviceLost ? "DEVICE_LOST" : g_fx.api.lastError(), deviceLost ? "session-long" : "30-frame");
+            sc->syncFailCount = 0; sc->syncSuccessStreak = 0;
+        }
+    } else if (recordAccepted && sc->syncFailCount > 0) {
+        if (++sc->syncSuccessStreak >= 60) {
+            FXLOG("Frayxel record stable after %d failure(s)", sc->syncFailCount);
+            sc->syncFailCount = 0; sc->syncSuccessStreak = 0;
+        }
     }
 
     // d. 输出收尾
@@ -4389,8 +4424,21 @@ static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* in
         if (info->pResults) for (uint32_t i = 0; i < info->swapchainCount; ++i) info->pResults[i] = submitRes;
         return submitRes;
     }
-    int sr = g_fx.api.submitted(s.stream, curSlot, s.fence[curSlot]);
-    if (sr != FXRT_OK) FXLOG("frayxel submitted failed %d: %s", sr, g_fx.api.lastError());
+    if (recordAccepted) {
+        int sr = g_fx.api.submitted(s.stream, curSlot, s.fence[curSlot]);
+        if (sr != FXRT_OK) {
+            FXLOG("frayxel submitted failed %d: %s", sr, g_fx.api.lastError());
+            sc->syncFailCount++; sc->syncSuccessStreak = 0;
+            if (g_fx.api.reset) (void)g_fx.api.reset(s.stream);
+            if (sc->syncFailCount >= 2) {
+                int prev = sc->suspendGenFrames.exchange(30, std::memory_order_acq_rel);
+                if (prev == 0) FXLOG("Frayxel record failures x%d; 30-frame generation cooldown", sc->syncFailCount);
+                sc->syncFailCount = 0; sc->syncSuccessStreak = 0;
+            }
+        }
+    } else {
+        FXTRACE("sync record not accepted; skipping submitted/retire");
+    }
 
     // g. 呈现生成帧（每个 acquired swapchain 图像一次 present）
     if (syncDeadline) {

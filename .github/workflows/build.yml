@@ -1,0 +1,34 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Frayxel-Layer
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ make libvulkan-dev
+
+      - name: Fetch Frayxel headers
+        run: git clone --depth 1 https://github.com/shiquc/Frayxel-Frame-Generation.git ../Frayxel-Frame-Generation
+
+      - name: Build release
+        run: make -j2
+
+      - name: Check release artifacts
+        run: |
+          test -f build/libfrayxel_layer.so
+          test -f build/libfx_vk_shim.so
+
+      - name: Build with AddressSanitizer / UBSan
+        run: make clean && make SANITIZE=1 -j2
+
+      - name: Check sanitizer artifacts
+        run: test -f build/libfrayxel_layer.so
