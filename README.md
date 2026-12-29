@@ -19,7 +19,7 @@ Frayxel-Layer 拦截应用的 `vkCreateSwapchainKHR` / `vkQueuePresentKHR` 等 W
 - **保守默认的直出/直入**：`FRAYXEL_DIRECT_INGEST=1` 默认把交换链图像直接作为 Frayxel 输入（省掉 current 拷贝）；`FRAYXEL_DIRECT_OUTPUT=0` 默认关闭直写交换链，生成帧先写内部图像再 blit，避免驱动因交换链带 STORAGE usage 而降低游戏自身渲染性能；需要最低延迟时可显式设 `FRAYXEL_DIRECT_OUTPUT=1`（或 `auto` 按格式/usage 自动启用）。
 - **显存按需分配**：直连输入时不分配 `current[3]`，直出时不分配内部输出图像，内部输出只按 `multiplier-1` 分配。
 - **HDR**：支持 `scRGB` 与 `HDR10 (PQ)` 交换链（需 Frayxel 对应能力位），`FRAYXEL_HDR=auto` 按交换链格式推断。
-- **低延迟调度**：图像预算等待上限（`FRAYXEL_WAIT_BUDGET_MS`）、零生成快路径（`FRAYXEL_FAST_PATH`）、slot/队列压力提前呈现、GPU 成本预算（`FRAYXEL_COST_BUDGET`）。
+- **低延迟调度**：图像预算等待上限（`FRAYXEL_WAIT_BUDGET_MS`）、零生成快路径（`FRAYXEL_FAST_PATH`）、slot/队列压力提前呈现、GPU 成本预算（`FRAYXEL_COST_BUDGET`）；统计文件提供 `gpu_delay_ms`（提交到 fence ready 延迟 EMA）和 `gpu_gov_stage`，并可用实验性 `FRAYXEL_GPU_GOVERNOR=1` 按 GPU 延迟闭环降载。
 - **真正的运行时开关**：即使通过 `VK_INSTANCE_LAYERS` 强制加载，`FRAYXEL_LAYER_ENABLE=0` / `FRAYXEL_DISABLE=1` 也会完全透传；默认 `FRAYXEL_LAYER_ENABLE=1` 时加载即启用。
 - **MangoHud / lsfg-vk 协作协议**：实现 lsfg-vk 的 `LSFGVKCreateQuery` / `LSFGVKPresentQuery` / `LSFGVKPresentInfo` 结构交互，兼容 MangoHud classic，并提供统计脚本显示原始应用 FPS 与总呈现 FPS。
 - **可移植默认路径**：层自动在自身所在目录寻找 `libfx_vk_shim.so` 和 `libfrayxel_vk.so`（同目录或上级目录），也可用 `FRAYXEL_LIB` / `FRAYXEL_SHIM` 显式覆盖。
@@ -158,6 +158,7 @@ gamemoderun prime-run mangohud "$@" -dx12
 | `FRAYXEL_FPS_DEBUG` | `0` | `1` 打印目标 FPS 计划/窗口调试日志（`fpsplan` / `fpswin`） |
 | `FRAYXEL_MIN_FPS` | `0`（关闭） | 源帧率低于该值时暂停生成，恢复到 `0.9×N` 以上才恢复（滞回）；`0`～`1000`，推荐 `30` |
 | `FRAYXEL_TIMING` | `1` | `0` 关闭 Frayxel GPU timing 查询（省计时开销）；同时停用基于实测 `flowMs/fusionMs` 的 `FRAYXEL_COST_BUDGET` 自适应 |
+| `FRAYXEL_GPU_GOVERNOR` | `0` | 实验性：按 GPU fence 延迟闭环降载；延迟 EMA `>1.5×帧周期` 连续 30 样本升一档，`<0.75×帧周期` 连续 15 样本降一档；stage1 每 2 对生成、stage2 每 3 对生成（默认关闭，建议实测后开启） |
 | `FRAYXEL_DISPLAY_HZ` | 未设 | 显示器刷新率 `1`～`1000`；目标 FPS 整除时启用 presenter deadline 网格与动态 FIFO 切换；`auto` 为实验性自动估计 |
 | `FRAYXEL_COST_BUDGET` | `0.85` | GPU 成本预算占应用帧间隔比例（`0`～`1`），`0` 关闭；依赖 `FRAYXEL_TIMING=1` 的实测 timing |
 | `FRAYXEL_STATS_FILE` | `/tmp/frayxel_stats.txt` | 统计文件路径，约每秒原子更新 |
@@ -220,8 +221,11 @@ queue_depth_max=...
 late_slots=...
 overdue=...
 late_cuts=...
+gpu_delay_ms=...
+gpu_gov_stage=...
 ```
 
+- `gpu_delay_ms`：worker 提交命令到 fence signaled 的 GPU 延迟 EMA（`FRAYXEL_TIMING=0` 且未开 governor 时为 0）；`gpu_gov_stage`：GPU 延迟 governor 当前档位（0/1/2）。
 - `app_fps` / `total_fps`：窗口内应用提交速率与总呈现帧率；`multiplier` 为输出/应用比例（取整）。
 - `hook_block_ms`：应用 present hook 内被 drain/acquire 等阻塞的平均耗时；`latency_ms`：job 从入队到原帧呈现的平均延迟。
 - `queue_depth(_max)`、`late_slots`、`overdue`、`late_cuts`：presenter 队列与 deadline 迟到/削减指标。
@@ -247,6 +251,17 @@ FRAYXEL_STATS_FILE=/tmp/frayxel_stats.txt vkcube
 - `FRAYXEL_EXTRA_IMAGES` 实际总图像数最多 8（受 `minImageCount` 赋值上限限制）；高倍率目标 FPS 若仍出现图像不足削减，可优先增加 `FRAYXEL_EXTRA_IMAGES`（0→2→5）而不是超过 8。
 - 在 Xvfb 上测试时（非真实桌面）如遇 Mesa device select 层崩溃，可设置 `VK_LOADER_LAYERS_DISABLE=VK_LAYER_MESA_device_select`；该项只针对测试环境，不影响真实桌面。
 - 本层与部分其他全局注入层（如多套插帧层同时启用）可能冲突；同一进程建议只启用一种插帧层，并按需设置 `DISABLE_LSFGVK=1` 等变量。
+
+## 设计与评估记录
+
+以下为我们实际评估后决定取舍的条目（供配置与后续开发参考）：
+
+| 条目 | 评估结果 | 结论 |
+|---|---|---|
+| cached-flow split（`fxRecordFlowVulkan` + `fxRecordComposeVulkan`） | 1920×1080 standard，GTX 1650，14 轮均值：固定 4×（3 输出）批量 `record` 3.1776 ms（flow 1.6294 + fusion 1.5482）vs 拆分 3.4331 ms（flow 1.7540 + fusion 1.6791，约 +8%）；3 phases 批量 3.3212 ms vs 拆分 3.3811 ms（约 +1.8%）；`imageBytes` 23,349,760 vs 32,197,120（+8.85 MB，额外一张原帧快照） | 本层每对原帧在 worker 一次提交内生成全部相位，拆分需额外提交/快照且无 GPU 工作节省，**不采用**；保留批量 `record`/`recordPhases` 路径 |
+| FIFO→MAILBOX 自动改写 | afmf-linux 实测与 Xvfb Wayland 验证：FIFO 下补帧翻倍 present 会挤掉真实帧；MAILBOX 可避免 | 默认 `FRAYXEL_PRESENT_MODE=auto` 自动改写；应用显式 present-mode 列表或 surface 不支持时保持原模式 |
+| direct output 默认关闭 | 参考 afmf-linux：交换链带 STORAGE usage 可能影响驱动压缩/游戏自身渲染，直写仅省一次 blit | 默认 `FRAYXEL_DIRECT_OUTPUT=0`，保留 `=1/auto` 给需要最低延迟的场景 |
+| GPU 延迟 governor | fence 延迟指标可观测；在 1080p/目标 1000 FPS 合成过载测试中 stage 正常升到 2；真实游戏收益尚未实测 | 指标默认采集，闭环降载默认关闭，需 `FRAYXEL_GPU_GOVERNOR=1` 显式启用 |
 
 ## 许可与致谢
 

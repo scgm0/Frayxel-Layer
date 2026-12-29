@@ -19,6 +19,7 @@
 //   FRAYXEL_FPS_DEBUG=1            （打印目标 FPS 计划/窗口调试日志）
 //   FRAYXEL_MIN_FPS=N              （源帧率低于 N 时暂停生成，恢复阈值 0.9×N 滞回；0=关闭，默认 0；推荐 30）
 //   FRAYXEL_TIMING=0               （关闭 Frayxel GPU timing 查询以省计时开销；同时停用基于实测 flow/fusion 的成本预算）
+//   FRAYXEL_GPU_GOVERNOR=1         （实验性：按 GPU fence 提交->ready 延迟闭环降载；默认关闭；>1.5×帧周期连续30样本升档、<0.75连续15样本降档，stage1 每2对生成、stage2 每3对生成）
 //   FRAYXEL_DISPLAY_HZ=N           （可选显示器刷新率；目标 FPS 整除 N 时启用 presenter deadline 呈现网格，生成帧按目标周期呈现）
 //   FRAYXEL_DISPLAY_HZ=auto        （实验性：由 present fence 完成间隔自动估计刷新率；可能不稳定，建议显式指定 N）
 //   FRAYXEL_COST_BUDGET=R          （GPU 成本预算上限占应用帧间隔比例，默认 0.85；0=关闭）
@@ -204,6 +205,7 @@ struct FxLayerConfig {
     bool fpsDebug = false;    // FRAYXEL_FPS_DEBUG=1
     double minFps = 0.0;      // FRAYXEL_MIN_FPS：源帧率低于该值时暂停生成（0=关闭，滞回恢复 0.9×floor）
     bool timing = true;       // FRAYXEL_TIMING=0 关闭 GPU timing 查询（同时停用基于实测的 costBudget）
+    bool gpuGovernor = false; // FRAYXEL_GPU_GOVERNOR=1：基于 fence 延迟的闭环降载（默认关闭，需实测后开启）
     std::string statsFile = "/tmp/frayxel_stats.txt"; // FRAYXEL_STATS_FILE
     int displayHz = 0;        // FRAYXEL_DISPLAY_HZ：可选显示器刷新率（节拍兼容提示；整除目标时启用 presenter deadline）
     bool displayHzAuto = false; // FRAYXEL_DISPLAY_HZ=auto：由 present fence 完成间隔自动估计刷新率（实验性）
@@ -243,6 +245,8 @@ struct FxLayerConfig {
         if (const char* e = getenv("FRAYXEL_FPS_DEBUG")) c.fpsDebug = !(e && *e && strcmp(e, "0") == 0);
         if (const char* e = getenv("FRAYXEL_MIN_FPS")) { double v = atof(e); if (v >= 0.0 && v <= 1000.0) c.minFps = v; }
         if (const char* e = getenv("FRAYXEL_TIMING")) c.timing = !(e && *e && strcmp(e, "0") == 0);
+        if (const char* e = getenv("FRAYXEL_GPU_GOVERNOR"))
+            c.gpuGovernor = e && *e && strcmp(e, "0") != 0 && strcmp(e, "false") != 0 && strcmp(e, "off") != 0;
         if (const char* e = getenv("FRAYXEL_STATS_FILE")) if (*e) c.statsFile = e;
         if (const char* e = getenv("FRAYXEL_DISPLAY_HZ")) {
             if (e[0] == 'a' || e[0] == 'A') c.displayHzAuto = true;
@@ -568,6 +572,17 @@ struct FxSwapchain {
     std::deque<uint32_t> retireQ;     // 由 presenter 线程独占访问：待 retire 的 slot
     int retireGen[FXRT_SLOT_COUNT]{}; // 由 presenter 线程独占访问：对应 retireQ 的帧 job.genCount
     std::atomic<int> suspendGenFrames{0};        // Frayxel record 连续失败后暂停生成帧数（hook 递减）
+    // GPU fence 延迟测量（worker 写 submitNs/递增 seq；presenter 轮询 fence 并更新 EMA/governor）
+    std::atomic<uint64_t> gpuSlotSubmitNs[FXRT_SLOT_COUNT]{};
+    std::atomic<uint64_t> gpuSlotSeq[FXRT_SLOT_COUNT]{};
+    double gpuDelayEmaNs = 0.0;         // presenter 线程独占（fxPollGpuLatency 更新）
+    int64_t gpuDelaySamples = 0;
+    int gpuGovLateStreak = 0;           // 连续 >1.5×frame 样本数（presenter 线程独占）
+    int gpuGovEarlyStreak = 0;          // 连续 <0.75×frame 样本数（presenter 线程独占）
+    std::atomic<int> gpuGovStage{0};    // 0=正常, 1=每2对生成, 2=每3对生成（hook 读取）
+    std::atomic<uint64_t> gpuGovPair{0};// hook 读取/递增生成对计数
+    std::atomic<double> gpuDelayMs{0.0};// 最近 GPU fence 延迟 EMA（ms，stats 读取）
+    std::atomic<double> gpuFrameNs{16'666'667.0}; // 当前调度帧周期（ns，hook 更新，presenter 读）
     std::atomic<double> timingFlowMs{0.0};      // 最近一次 timing flow 耗时（ms）
     std::atomic<double> timingFusionPerMs{0.0}; // 每张生成帧 fusion 耗时（ms，已除以 genCount）
     VkResult deferredResult = VK_SUCCESS;
@@ -705,6 +720,9 @@ static void fxUpdateSourceInterval(FxSwapchain* sc, const std::chrono::steady_cl
         }
     }
     sc->lastArrival = nowT;
+    const double tf = g_global->cfg.fpsTarget > 0 ? (1e9 / (double)g_global->cfg.fpsTarget)
+        : std::clamp(sc->intervalNs > 0.0 ? sc->intervalNs : 16'666'667.0, 4'000'000.0, 100'000'000.0);
+    sc->gpuFrameNs.store(tf, std::memory_order_relaxed);
 }
 
 struct FxFramePlan {
@@ -1014,6 +1032,30 @@ static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock:
     g_global->fpsGenCount = (uint32_t)n;
     g_global->fpsMultiplier = n + 1;
     return p;
+}
+
+// FRAYXEL_GPU_GOVERNOR：按 GPU fence 延迟闭环降载（参考 afmf-linux governor）。
+// stage0 正常；stage1 每 2 对只生成 1 对；stage2 每 3 对只生成 1 对；未选中的对置零生成但保留历史更新。
+// 显式 FRAYXEL_FPS_MIN_MULT 下限优先（genCount<=gmin 不跳过）。
+static void fxApplyGpuGovernor(FxSwapchain* sc, FxFramePlan& p) {
+    const FxLayerConfig& c = g_global->cfg;
+    if (!c.gpuGovernor || !sc || p.genCount <= 0) return;
+    const int stage = sc->gpuGovStage.load(std::memory_order_relaxed);
+    if (stage <= 0) return;
+    const int maxMult = sc->stream.valid ? sc->stream.multiplier : c.multiplier;
+    const int gmin = std::clamp(c.fpsMinMult, 0, std::min(maxMult - 1, (int)FX_MAX_OUTPUTS));
+    if (p.genCount <= gmin) return;
+    const uint64_t divisor = stage >= 2 ? 3 : 2;
+    const uint64_t pair = sc->gpuGovPair.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((pair % divisor) == 0) return; // 选中的对保持原生成数
+    const int newGen = gmin;
+    p.genCount = newGen;
+    p.outMask = (newGen > 0) ? ((1u << newGen) - 1u) : 0u;
+    p.rate = newGen + 1; if (p.rate < 2) p.rate = 2;
+    if (p.usePhases && newGen > 0) {
+        for (int i = 0; i < newGen; ++i) p.times[i] = (float)(i + 1) / (float)(newGen + 1);
+    }
+    if (newGen == 0) { g_global->fpsGenCount = 0; g_global->fpsMultiplier = 1; }
 }
 
 // 记录本次 present hook 中非正常的内部阻塞耗时（drain/acquire/workQ 等待），
@@ -2585,6 +2627,8 @@ struct FxLatencyMetrics {
     uint64_t lateSlots = 0;     // 累计 deadline 快进跳过的空槽数
     uint64_t overdue = 0;       // 累计迟到超过 1.1T 的帧数
     uint64_t lateCuts = 0;      // 累计因过载/呈现滞后削减的生成帧数
+    double gpuDelayMs = 0.0;    // 最近 GPU fence 完成延迟 EMA（ms，提交到 fence signaled）
+    int gpuGovStage = 0;        // GPU 延迟 governor 当前档位（0=正常，1=每2对，2=每3对）
 };
 
 static void fxWriteStats(const char* path, double appFps, double outFps, int mult, bool active,
@@ -2597,10 +2641,11 @@ static void fxWriteStats(const char* path, double appFps, double outFps, int mul
     if (lm && n >= 0 && (size_t)n < sizeof(buf)) {
         int m = snprintf(buf + n, sizeof(buf) - (size_t)n,
                          "hook_block_ms=%.3f\nlatency_ms=%.3f\nqueue_depth=%u\nqueue_depth_max=%u\n"
-                         "late_slots=%llu\noverdue=%llu\nlate_cuts=%llu\n",
+                         "late_slots=%llu\noverdue=%llu\nlate_cuts=%llu\n"
+                         "gpu_delay_ms=%.3f\ngpu_gov_stage=%d\n",
                          lm->hookBlockMs, lm->latencyMs, lm->queueDepth, lm->queueDepthMax,
                          (unsigned long long)lm->lateSlots, (unsigned long long)lm->overdue,
-                         (unsigned long long)lm->lateCuts);
+                         (unsigned long long)lm->lateCuts, lm->gpuDelayMs, lm->gpuGovStage);
         if (m > 0) n = std::min((size_t)n + (size_t)m, sizeof(buf) - 1);
     }
     if (n <= 0) return;
@@ -2971,6 +3016,8 @@ static bool fxRecordJob(FxSwapchain* sc, const FxSwapchain::Job& job, const uint
     return true;
 }
 
+static double fxSteadyNs();
+
 static void fxWorkerMain(FxSwapchain* sc) {
     FxDevice* d = sc->d;
     FxStream& s = sc->stream;
@@ -2987,6 +3034,7 @@ static void fxWorkerMain(FxSwapchain* sc) {
             sc->workDrainCond.notify_all();
         }
         const uint32_t curSlot = job->slot;
+        bool fenceReady = false;
         FXDIAG("worker job slot=%u gen=%d fail=%d skip=%d", curSlot, job->genCount, (int)job->fail, (int)job->skipFrayxel);
         FXTRACE("worker job slot=%u gen=%d fail=%d skip=%d", curSlot, job->genCount, (int)job->fail, (int)job->skipFrayxel);
         if (!job->fail && job->skipFrayxel) {
@@ -3069,7 +3117,7 @@ static void fxWorkerMain(FxSwapchain* sc) {
                 (void)hardRes;
             }
             VkResult sr = VK_SUCCESS;
-            bool fenceReady = false;
+            fenceReady = false;
             bool recordFailed = false;
             bool accepted = false;
             int recordStatus = FXRT_FAILED;
@@ -3124,6 +3172,11 @@ static void fxWorkerMain(FxSwapchain* sc) {
                              &s.presentSem[curSlot][0], 1, VK_NULL_HANDLE); }
             if (sr == VK_SUCCESS) FXLOG("async fallback submitted (slot %u gen=%d fail)", curSlot, job->genCount);
         }
+        if (!job->fail && !job->skipFrayxel && fenceReady &&
+            (g_global->cfg.timing || g_global->cfg.gpuGovernor)) {
+            sc->gpuSlotSubmitNs[curSlot].store((uint64_t)fxSteadyNs(), std::memory_order_relaxed);
+            sc->gpuSlotSeq[curSlot].fetch_add(1, std::memory_order_release);
+        }
         {
             std::lock_guard<std::mutex> jl(sc->jobLock);
             sc->jobs.push_back(job);
@@ -3166,6 +3219,51 @@ static void fxPresenterRetire(FxSwapchain* sc, FxStream& s) {
 
 static double fxSteadyNs() {
     return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// presenter 线程轮询各 slot 提交后的 GPU fence：测量 submit -> fence signaled 延迟 EMA，
+// 并在 FRAYXEL_GPU_GOVERNOR=1 时更新闭环降载档位（>1.5×frame 连续30样本升档，<0.75×frame 连续15样本降档）。
+static void fxPollGpuLatency(FxSwapchain* sc, FxDevice* d, FxStream& s, uint64_t* polledSeq) {
+    if (!sc || !d || !d->waitForFences) return;
+    const FxLayerConfig& c = g_global->cfg;
+    if (!(c.timing || c.gpuGovernor)) return;
+    const double nowNs = fxSteadyNs();
+    for (uint32_t i = 0; i < FXRT_SLOT_COUNT; ++i) {
+        const uint64_t seq = sc->gpuSlotSeq[i].load(std::memory_order_acquire);
+        if (seq == 0 || seq == polledSeq[i]) continue;
+        VkFence f = s.fence[i];
+        if (f == VK_NULL_HANDLE) continue;
+        VkResult r = d->waitForFences(d->device, 1, &f, VK_TRUE, 0);
+        if (r == VK_TIMEOUT) continue;
+        polledSeq[i] = seq;
+        if (r != VK_SUCCESS) continue;
+        const uint64_t submitNs = sc->gpuSlotSubmitNs[i].load(std::memory_order_relaxed);
+        const double delayNs = nowNs - (double)submitNs;
+        if (!(delayNs > 0.0) || delayNs > 500'000'000.0) continue;
+        sc->gpuDelayEmaNs = sc->gpuDelayEmaNs <= 0.0 ? delayNs : (sc->gpuDelayEmaNs * 0.8 + delayNs * 0.2);
+        sc->gpuDelaySamples++;
+        sc->gpuDelayMs.store(sc->gpuDelayEmaNs / 1e6, std::memory_order_relaxed);
+        if (!c.gpuGovernor) continue;
+        const double frameNs = sc->gpuFrameNs.load(std::memory_order_relaxed);
+        const double ratio = frameNs > 0.0 ? sc->gpuDelayEmaNs / frameNs : 0.0;
+        if (ratio > 1.5) { sc->gpuGovLateStreak++; sc->gpuGovEarlyStreak = 0; }
+        else if (ratio < 0.75) { sc->gpuGovEarlyStreak++; sc->gpuGovLateStreak = 0; }
+        else { sc->gpuGovLateStreak = 0; sc->gpuGovEarlyStreak = 0; }
+        int stage = sc->gpuGovStage.load(std::memory_order_relaxed);
+        if (sc->gpuGovLateStreak >= 30 && stage < 2) {
+            stage++;
+            sc->gpuGovStage.store(stage, std::memory_order_relaxed);
+            sc->gpuGovLateStreak = 0; sc->gpuGovEarlyStreak = 0;
+            FXLOG("GPU latency governor: stage %d (delay %.2fms / frame %.2fms = %.2fx, samples=%lld)",
+                  stage, sc->gpuDelayEmaNs / 1e6, frameNs / 1e6, ratio, (long long)sc->gpuDelaySamples);
+        } else if (sc->gpuGovEarlyStreak >= 15 && stage > 0) {
+            stage--;
+            sc->gpuGovStage.store(stage, std::memory_order_relaxed);
+            sc->gpuGovLateStreak = 0; sc->gpuGovEarlyStreak = 0;
+            FXLOG("GPU latency governor: restore stage %d (delay %.2fms / frame %.2fms = %.2fx, samples=%lld)",
+                  stage, sc->gpuDelayEmaNs / 1e6, frameNs / 1e6, ratio, (long long)sc->gpuDelaySamples);
+        }
+    }
 }
 
 static double fxSyncWaitUntil(FxSwapchain* sc, double dueNs) {
@@ -3495,6 +3593,7 @@ static void fxPresenterMain(FxSwapchain* sc) {
     FxStream& s = sc->stream;
     fxShimBindDevice(d);
     std::deque<FxPresentItem> pending;
+    uint64_t gpuPolledSeq[FXRT_SLOT_COUNT]{};
     const bool fifoMode = (sc->usedPresentMode == VK_PRESENT_MODE_FIFO_KHR ||
                            sc->usedPresentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR ||
                            sc->usedPresentMode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR);
@@ -3502,6 +3601,7 @@ static void fxPresenterMain(FxSwapchain* sc) {
         fxFlushStatsWrite();
         fxPresenterRetire(sc, s);
         fxPollPresentFences(sc, d);
+        fxPollGpuLatency(sc, d, s, gpuPolledSeq);
         {
             std::unique_lock<std::mutex> jl(sc->jobLock);
             while (!sc->jobs.empty()) {
@@ -3652,6 +3752,8 @@ static void fxPresenterMain(FxSwapchain* sc) {
             }
             const uint32_t curSlot = item.job->slot;
             FXDIAG("presenter job done slot=%u gen=%d fail=%d accepted=%d", curSlot, item.job->genCount, (int)item.job->fail, (int)item.job->frayxelAccepted);
+            // 该 slot 即将释放并可能被 worker 复用/重置 fence：消费当前 seq，避免下一轮 poll 碰到复用后的 fence。
+            gpuPolledSeq[curSlot] = sc->gpuSlotSeq[curSlot].load(std::memory_order_acquire);
             {
                 std::lock_guard<std::mutex> jl(sc->jobLock);
                 if (item.job->frayxelAccepted) {
@@ -3809,6 +3911,8 @@ static void fxUpdateStats(FxSwapchain* sc, int genCount) {
             lm.lateSlots = sc->presentLateSlots.load(std::memory_order_relaxed);
             lm.overdue = sc->presentOverdue.load(std::memory_order_relaxed);
             { std::lock_guard<std::mutex> pl(sc->phaseMtx); lm.lateCuts = sc->phaseLateDrops; }
+            lm.gpuDelayMs = sc->gpuDelayMs.load(std::memory_order_relaxed);
+            lm.gpuGovStage = sc->gpuGovStage.load(std::memory_order_relaxed);
         }
         fxFpsWindow(sc, appFps, outFps, lm);
         int avgMult = (g_global->statApp > 0)
@@ -3925,6 +4029,7 @@ static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* in
     if (sc->active && sc->stream.valid && maxMult >= 2) {
         fxUpdateSourceInterval(sc, nowT);
         FxFramePlan fp = fxPlanFrame(sc, nowT);
+        fxApplyGpuGovernor(sc, fp);
         genCount = fp.genCount; rate = fp.rate; outMask = fp.outMask; usePhases = fp.usePhases;
         std::memcpy(phaseTimes, fp.times, sizeof(phaseTimes));
         const bool syncFifo = (sc->usedPresentMode == VK_PRESENT_MODE_FIFO_KHR ||
@@ -4453,6 +4558,7 @@ static VkResult myQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
     fxUpdateSourceInterval(sc, nowT);
     {
         FxFramePlan fp = fxPlanFrame(sc, nowT);
+        fxApplyGpuGovernor(sc, fp);
         genCount = fp.genCount; rate = fp.rate; outMask = fp.outMask; usePhases = fp.usePhases;
         std::memcpy(phaseTimes, fp.times, sizeof(phaseTimes));
     }
