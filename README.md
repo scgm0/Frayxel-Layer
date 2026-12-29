@@ -9,7 +9,8 @@ Frayxel-Layer 拦截应用的 `vkCreateSwapchainKHR` / `vkQueuePresentKHR` 等 W
 ## 功能特性
 
 - **任意倍率 2×～6×**：配合 Frayxel v0.7.3+ 五输出槽（V2 ABI）一次处理多个输出帧。
-- **目标 FPS 相位调度**：`FRAYXEL_FPS` 使用 `fxRecordPhasesVulkan`（Frayxel v0.7.5+ `FXRT_CAP_PHASES`）在非整数倍率下生成任意时刻中间帧；也支持跨对内容时间网格、目标 FPS 成本预算与迟到反馈；无该能力时自动回退旧的整数倍率控制器。
+- **目标 FPS 相位调度**：`FRAYXEL_FPS` 使用 `fxRecordPhasesVulkan`（Frayxel v0.7.5+ `FXRT_CAP_PHASES`）在非整数倍率下生成任意时刻中间帧；也支持跨对内容时间网格、目标 FPS 成本预算与迟到反馈；无该能力时自动回退旧的整数倍率控制器。调度器带卡顿处理（间隔钳制到 `max(2.5×EMA, 50ms)`，≥250ms 暂停重置）和 98%/94% 源帧率直通滞回（接近目标时只更新历史、不插入偶发单帧，退出时不重新预热）。
+- **故障恢复与最低帧率保护**：Frayxel record 失败时立即清空历史并在下一帧预热；短时间内累计 2 次失败进入 30 帧冷却（跳过 SDK、仅转发原帧呈现），`FXRT_DEVICE_LOST` 则本次会话停用生成并保持原帧；`FRAYXEL_MIN_FPS=N` 在源帧率低于 N 时暂停生成，恢复到 `0.9×N` 以上才恢复。
 - **异步队列与线程**：额外 compute 队列、三槽流、worker 录制与 presenter 呈现；支持 `FRAYXEL_ASYNC=0` 同步兼容路径。
 - **动态 FIFO / FIFO_LATEST_READY / 自动 MAILBOX**：目标 FPS 且整除 `FRAYXEL_DISPLAY_HZ` 时按 deadline 网格呈现，并在 FIFO 与 FIFO_LATEST_READY 间动态切换；默认 `FRAYXEL_PRESENT_MODE=auto` 在应用选择 FIFO/FIFO_RELAXED 且 surface 支持 MAILBOX 时自动改用 MAILBOX，避免补帧翻倍 present 在 FIFO 下挤掉真实帧（应用使用显式 present-mode 列表时保持不动）；也可用 `keep`/`mailbox`/`latest` 固定策略。非 FIFO / 固定倍率也有对应的 pacing 兜底。
 - **present 链安全透传与回退**：识别并转发 `VkPresentIdKHR` / `VkPresentId2KHR` / present fence / present mode / present timing / LSFGVK 查询等结构；遇到未知 `sType` 会停止异步路径并以同步内联 present 保留应用原始链，避免丢失扩展数据或使用调用期悬空指针；同步与异步路径共用公平 WSI 锁与分片等待。
@@ -155,8 +156,10 @@ gamemoderun prime-run mangohud "$@" -dx12
 | `FRAYXEL_FPS_MAX_MULT` | `0`（= `multiplier-1`） | 自适应时每对应用帧最多生成帧数（`1`～`5`，受 `multiplier-1` 约束） |
 | `FRAYXEL_FPS_PHASES` | `1` | `0` 禁用任意时刻相位调度，强制旧的整数倍率控制器 |
 | `FRAYXEL_FPS_DEBUG` | `0` | `1` 打印目标 FPS 计划/窗口调试日志（`fpsplan` / `fpswin`） |
+| `FRAYXEL_MIN_FPS` | `0`（关闭） | 源帧率低于该值时暂停生成，恢复到 `0.9×N` 以上才恢复（滞回）；`0`～`1000`，推荐 `30` |
+| `FRAYXEL_TIMING` | `1` | `0` 关闭 Frayxel GPU timing 查询（省计时开销）；同时停用基于实测 `flowMs/fusionMs` 的 `FRAYXEL_COST_BUDGET` 自适应 |
 | `FRAYXEL_DISPLAY_HZ` | 未设 | 显示器刷新率 `1`～`1000`；目标 FPS 整除时启用 presenter deadline 网格与动态 FIFO 切换；`auto` 为实验性自动估计 |
-| `FRAYXEL_COST_BUDGET` | `0.85` | GPU 成本预算占应用帧间隔比例（`0`～`1`），`0` 关闭 |
+| `FRAYXEL_COST_BUDGET` | `0.85` | GPU 成本预算占应用帧间隔比例（`0`～`1`），`0` 关闭；依赖 `FRAYXEL_TIMING=1` 的实测 timing |
 | `FRAYXEL_STATS_FILE` | `/tmp/frayxel_stats.txt` | 统计文件路径，约每秒原子更新 |
 | `FRAYXEL_ASYNC` | `1` | `0` 关闭异步 presenter 线程，走同步路径 |
 | `FRAYXEL_PACING` | `1` | `0` 关闭 pacing 等待 |

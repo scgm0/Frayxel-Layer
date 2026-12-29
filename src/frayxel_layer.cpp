@@ -17,6 +17,8 @@
 //   FRAYXEL_FPS_MAX_MULT=G         （自适应时每对应用帧最多生成 G 张，默认 maxMult-1）
 //   FRAYXEL_FPS_PHASES=0           （禁用任意时刻相位调度，强制使用旧的整数倍率爬山控制器）
 //   FRAYXEL_FPS_DEBUG=1            （打印目标 FPS 计划/窗口调试日志）
+//   FRAYXEL_MIN_FPS=N              （源帧率低于 N 时暂停生成，恢复阈值 0.9×N 滞回；0=关闭，默认 0；推荐 30）
+//   FRAYXEL_TIMING=0               （关闭 Frayxel GPU timing 查询以省计时开销；同时停用基于实测 flow/fusion 的成本预算）
 //   FRAYXEL_DISPLAY_HZ=N           （可选显示器刷新率；目标 FPS 整除 N 时启用 presenter deadline 呈现网格，生成帧按目标周期呈现）
 //   FRAYXEL_DISPLAY_HZ=auto        （实验性：由 present fence 完成间隔自动估计刷新率；可能不稳定，建议显式指定 N）
 //   FRAYXEL_COST_BUDGET=R          （GPU 成本预算上限占应用帧间隔比例，默认 0.85；0=关闭）
@@ -200,6 +202,8 @@ struct FxLayerConfig {
     int fpsMaxMult = 0;       // FRAYXEL_FPS_MAX_MULT：自适应补帧时每对应用帧最多生成帧数（0=mult）
     bool fpsPhases = true;    // FRAYXEL_FPS_PHASES=0 禁用任意时刻相位调度（即使库支持也走旧整数控制器）
     bool fpsDebug = false;    // FRAYXEL_FPS_DEBUG=1
+    double minFps = 0.0;      // FRAYXEL_MIN_FPS：源帧率低于该值时暂停生成（0=关闭，滞回恢复 0.9×floor）
+    bool timing = true;       // FRAYXEL_TIMING=0 关闭 GPU timing 查询（同时停用基于实测的 costBudget）
     std::string statsFile = "/tmp/frayxel_stats.txt"; // FRAYXEL_STATS_FILE
     int displayHz = 0;        // FRAYXEL_DISPLAY_HZ：可选显示器刷新率（节拍兼容提示；整除目标时启用 presenter deadline）
     bool displayHzAuto = false; // FRAYXEL_DISPLAY_HZ=auto：由 present fence 完成间隔自动估计刷新率（实验性）
@@ -237,6 +241,8 @@ struct FxLayerConfig {
         if (const char* e = getenv("FRAYXEL_FPS_MAX_MULT")) { int v = atoi(e); if (v >= 1 && v <= 5) c.fpsMaxMult = v; }
         if (const char* e = getenv("FRAYXEL_FPS_PHASES")) c.fpsPhases = !(e && *e && strcmp(e, "0") == 0);
         if (const char* e = getenv("FRAYXEL_FPS_DEBUG")) c.fpsDebug = !(e && *e && strcmp(e, "0") == 0);
+        if (const char* e = getenv("FRAYXEL_MIN_FPS")) { double v = atof(e); if (v >= 0.0 && v <= 1000.0) c.minFps = v; }
+        if (const char* e = getenv("FRAYXEL_TIMING")) c.timing = !(e && *e && strcmp(e, "0") == 0);
         if (const char* e = getenv("FRAYXEL_STATS_FILE")) if (*e) c.statsFile = e;
         if (const char* e = getenv("FRAYXEL_DISPLAY_HZ")) {
             if (e[0] == 'a' || e[0] == 'A') c.displayHzAuto = true;
@@ -542,6 +548,8 @@ struct FxSwapchain {
         bool appTimingValid = false;       // VkPresentTimingsInfoEXT（present timing）
         VkPresentTimingInfoEXT appTimingInfo{};
         bool resetBefore = false;          // 零生成快路径恢复后首帧：以 FXRT_RESET_BEFORE 重建 Frayxel 历史
+        bool skipFrayxel = false;          // Frayxel 连续失败冷却期间：跳过 SDK 记录，只消费 app semaphore
+        bool frayxelAccepted = false;      // worker 已向 SDK submitted 成功：presenter 才调用 retire
         int reservedCost = 0;              // hook 预定的图像预算（genCount+1）；worker 降级时同步调整
         double intervalSnapNs = 0.0;       // 入队时的应用帧间隔 EMA 快照（presenter 对齐网格用）
         double acqBudgetNs = 6'000'000.0;  // worker 获取生成帧图像的时间预算（ns；按 1ms 片等待驱动释放图像）
@@ -559,6 +567,7 @@ struct FxSwapchain {
     bool slotBusy[FXRT_SLOT_COUNT]{}; // 由 jobLock 保护：该 slot 是否还有未 retire 的帧
     std::deque<uint32_t> retireQ;     // 由 presenter 线程独占访问：待 retire 的 slot
     int retireGen[FXRT_SLOT_COUNT]{}; // 由 presenter 线程独占访问：对应 retireQ 的帧 job.genCount
+    std::atomic<int> suspendGenFrames{0};        // Frayxel record 连续失败后暂停生成帧数（hook 递减）
     std::atomic<double> timingFlowMs{0.0};      // 最近一次 timing flow 耗时（ms）
     std::atomic<double> timingFusionPerMs{0.0}; // 每张生成帧 fusion 耗时（ms，已除以 genCount）
     VkResult deferredResult = VK_SUCCESS;
@@ -577,6 +586,8 @@ struct FxSwapchain {
     double phaseAcc = 0.0;         // 累计应补的生成帧数（整数部分为本对生成张数，小数部分为相位余量）
     double phaseEmaNs = 0.0;       // 应用帧间隔 EMA（用于生成数上限的抗抖动基准）
     int phaseEmaSamples = 0;
+    bool phasePassthrough = false; // 98%/94% 源帧率直通滞回（保留历史更新，不生成）
+    bool minFpsBlocked = false;    // FRAYXEL_MIN_FPS 滞回门控（phaseMtx 保护）
     double phaseTargetNs = 0.0;    // 当前目标周期 1e9/fpsTarget
     uint64_t phaseDropped = 0;     // 因超出上限、抖动/成本预算丢弃的生成帧数（调试）
     uint64_t phaseGridHits = 0;    // 采用连续内容网格时刻的 pair 数（调试）
@@ -678,6 +689,24 @@ static int fxPendingQueueLimit(const FxSwapchain* sc) {
     return std::max(4, 2 * (gmax + 1));
 }
 
+// 源帧间隔 EMA（同步/异步共用）：系统性卡顿钳制到 max(2.5×EMA, 50ms)，>250ms 暂停重置，
+// 避免单帧卡顿污染 pacing/hold/min-fps 判断；EMA alpha=0.2 与 Magpie AdaptiveFrameScheduler 一致。
+static void fxUpdateSourceInterval(FxSwapchain* sc, const std::chrono::steady_clock::time_point& nowT) {
+    if (!sc) return;
+    if (sc->lastArrival.time_since_epoch().count() != 0) {
+        const double dt = std::chrono::duration<double, std::nano>(nowT - sc->lastArrival).count();
+        if (dt > 250'000'000.0) {
+            sc->intervalNs = 0.0; // 暂停/长卡顿：重新学习
+        } else if (dt > 1000.0 && dt < 1'000'000'000.0) {
+            const double ema = sc->intervalNs;
+            double sample = dt;
+            if (ema > 0.0) sample = std::min(sample, std::max(ema * 2.5, 50'000'000.0));
+            sc->intervalNs = (ema <= 0.0) ? dt : (ema * 0.8 + sample * 0.2);
+        }
+    }
+    sc->lastArrival = nowT;
+}
+
 struct FxFramePlan {
     int genCount = 0;
     int rate = 2;
@@ -688,8 +717,31 @@ struct FxFramePlan {
 static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock::time_point& nowT) {
     FxFramePlan p;
     const FxLayerConfig& c = g_global->cfg;
+    bool minBlocked = false;
+    if (c.minFps > 0.0) {
+        std::lock_guard<std::mutex> pl(sc->phaseMtx);
+        const double floorPeriod = 1e9 / c.minFps;
+        if (sc->intervalNs > 0.0) {
+            if (!sc->minFpsBlocked && sc->intervalNs > floorPeriod) {
+                sc->minFpsBlocked = true;
+                static std::atomic<uint64_t> mflog{0};
+                uint64_t mn = ++mflog;
+                if (mn <= 3 || (mn % 240) == 0)
+                    FXLOG("FRAYXEL_MIN_FPS=%.1f: source %.2fms > floor %.2fms; pausing generation", c.minFps, sc->intervalNs / 1e6, floorPeriod / 1e6);
+            } else if (sc->minFpsBlocked && sc->intervalNs < floorPeriod * 0.9) {
+                sc->minFpsBlocked = false;
+                FXLOG("FRAYXEL_MIN_FPS=%.1f: source %.2fms recovered; resuming generation", c.minFps, sc->intervalNs / 1e6);
+            }
+        }
+        minBlocked = sc->minFpsBlocked;
+    }
     const int maxMult = sc->stream.valid ? sc->stream.multiplier : c.multiplier;
     if (c.fpsTarget <= 0) {
+        if (minBlocked) {
+            p.genCount = 0; p.rate = 2; p.outMask = 0u;
+            g_global->fpsGenCount = 0; g_global->fpsMultiplier = 1;
+            return p;
+        }
         p.genCount = maxMult - 1;
         p.rate = p.genCount + 1; if (p.rate < 2) p.rate = 2;
         p.outMask = (p.genCount > 0) ? ((1u << p.genCount) - 1u) : 0u;
@@ -704,6 +756,11 @@ static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock:
     const bool phases = sc->stream.valid && sc->stream.hasPhases && c.fpsPhases;
     if (!phases) {
         // 旧库/显式禁用：整数倍率控制器选择的 G（0..maxMult-1）
+        if (minBlocked) {
+            p.genCount = 0; p.rate = 2; p.outMask = 0u;
+            g_global->fpsGenCount = 0; g_global->fpsMultiplier = 1;
+            return p;
+        }
         int g = std::clamp(g_global->fpsDesiredG, gmin, gmax);
         p.genCount = g;
         p.rate = g + 1; if (p.rate < 2) p.rate = 2;
@@ -719,6 +776,7 @@ static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock:
     double dbgRaw = 0.0, dbgBlock = 0.0, dbgAcc = 0.0;
     uint64_t dbgHits = 0, dbgFallbacks = 0;
     uint32_t dbgQueue = 0;
+    bool dbgPass = false;
     {
         std::lock_guard<std::mutex> pl(sc->phaseMtx);
         sc->phaseTargetNs = targetNs;
@@ -761,22 +819,68 @@ static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock:
             double renderNs = rawNs - sc->phasePrevHookBlockNs;
             sc->phasePrevHookBlockNs = 0.0;
             if (renderNs < 0.0) renderNs = 0.0;
+            // 卡顿处理（参考 Magpie AdaptiveFrameScheduler）：
+            // 1) 单次间隔 > max(2.5×EMA, 50ms) 时钳制调度用间隔，避免卡顿后一次性爆发补多帧；
+            // 2) 暂停/长间隔 > 250ms 时重置欠账/网格/EMA，等下一张原帧重新开始。
+            const double emaBefore = sc->phaseEmaSamples >= 8 ? sc->phaseEmaNs : 0.0;
+            const double hitchLimitNs = emaBefore > 0.0 ? std::max(emaBefore * 2.5, 50'000'000.0) : 0.0;
+            const bool pause = renderNs > 250'000'000.0;
+            const bool hitch = !pause && hitchLimitNs > 0.0 && renderNs > hitchLimitNs;
+            double schedNs = hitch ? hitchLimitNs : renderNs;
+            if (hitch) {
+                static std::atomic<uint64_t> hlog{0};
+                uint64_t hn = ++hlog;
+                if (hn <= 3 || (hn % 240) == 0)
+                    FXLOG("scheduler hitch clamp: interval %.2fms -> %.2fms (EMA %.2fms)", renderNs / 1e6, schedNs / 1e6, emaBefore / 1e6);
+            }
             const double prevContent = (double)sc->phaseContentNs;
-            const double contentNow = prevContent + renderNs;
-            const bool reset = (renderNs <= 0.0) || (renderNs > 1'000'000'000.0);
+            const double contentNow = prevContent + schedNs;
+            const bool reset = (renderNs <= 0.0) || pause || (renderNs > 1'000'000'000.0);
             if (reset) {
-                // 卡顿/时间跳变：重置欠账与内容网格，不补爆发；同时消费已有 overdue 计数避免陈旧削减
+                // 暂停/时间跳变：重置欠账与内容网格，不补爆发；同时消费已有 overdue 计数避免陈旧削减
                 sc->phaseAcc = 0.0;
                 sc->phaseContentNs = (uint64_t)contentNow;
                 sc->phaseNextGridNs = contentNow + targetNs;
                 sc->phaseOverdueSeen = sc->presentOverdue.load(std::memory_order_relaxed);
+                sc->phasePassthrough = false;
+                if (pause || renderNs > 1'000'000'000.0) {
+                    sc->phaseEmaNs = 0.0;
+                    sc->phaseEmaSamples = 0;
+                }
                 n = 0;
             } else {
-                // 应用帧间隔 EMA：只做生成数上限的稳健基准，不参与欠账计算。
-                if (sc->phaseEmaSamples <= 0) sc->phaseEmaNs = renderNs;
-                else sc->phaseEmaNs = sc->phaseEmaNs * 0.9 + renderNs * 0.1;
+                // 应用帧间隔 EMA：只做生成数上限的稳健基准，不参与欠账计算。卡顿帧用钳制后的间隔。
+                if (sc->phaseEmaSamples <= 0) sc->phaseEmaNs = schedNs;
+                else sc->phaseEmaNs = sc->phaseEmaNs * 0.8 + schedNs * 0.2;
                 if (sc->phaseEmaSamples < 1000000) sc->phaseEmaSamples++;
-                sc->phaseAcc += renderNs / targetNs - 1.0;
+                // 98% / 94% 直通滞回：源帧率接近目标时不再插入偶发生成帧（避免 1/n 拍抖动），
+                // 仍按零生成作业更新 Frayxel 历史，退出直通时不会重新预热。gmin>0 时尊重显式下限。
+                if (gmin == 0) {
+                    if (sc->phasePassthrough) {
+                        if (schedNs >= targetNs / 0.94) {
+                            sc->phasePassthrough = false;
+                            static std::atomic<uint64_t> ptxlog{0};
+                            uint64_t pn = ++ptxlog;
+                            if (pn <= 3 || (pn % 240) == 0)
+                                FXLOG("scheduler passthrough exit: source interval %.2fms >= %.2fms (source < 94%% target)", schedNs / 1e6, targetNs / 0.94 / 1e6);
+                        }
+                    } else if (schedNs <= targetNs / 0.98) {
+                        sc->phasePassthrough = true;
+                        static std::atomic<uint64_t> ptnlog{0};
+                        uint64_t pn = ++ptnlog;
+                        if (pn <= 3 || (pn % 240) == 0)
+                            FXLOG("scheduler passthrough enter: source interval %.2fms <= %.2fms (source >= 98%% target); history-only", schedNs / 1e6, targetNs / 0.98 / 1e6);
+                    }
+                } else {
+                    sc->phasePassthrough = false;
+                }
+                if (sc->phasePassthrough) {
+                    sc->phaseAcc = 0.0;
+                    sc->phaseContentNs = (uint64_t)contentNow;
+                    sc->phaseNextGridNs = contentNow + targetNs;
+                    n = 0;
+                } else {
+                sc->phaseAcc += schedNs / targetNs - 1.0;
                 if (sc->phaseAcc < -1.0) sc->phaseAcc = -1.0;
                 if (sc->phaseAcc > (double)gmax + 2.0) {
                     const double excess = sc->phaseAcc - (double)gmax;
@@ -817,7 +921,7 @@ static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock:
                     const double flow = sc->timingFlowMs.load(std::memory_order_relaxed);
                     const double fper = sc->timingFusionPerMs.load(std::memory_order_relaxed);
                     if (flow > 0.0 && fper > 0.0) {
-                        const double budgetMs = c.costBudget * std::max(renderNs, targetNs) / 1e6;
+                        const double budgetMs = c.costBudget * std::max(schedNs, targetNs) / 1e6;
                         int nBudget = (int)std::floor(std::max(0.0, budgetMs - flow) / fper + 1e-9);
                         if (nBudget < gmin) nBudget = gmin;
                         if (nBudget < n) { sc->phaseDropped += (uint64_t)(n - nBudget); n = nBudget; }
@@ -851,9 +955,9 @@ static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock:
                 // 上限基准用 min(renderNs, EMA 间隔)，但 EMA 需积累足够样本且与当前帧同一量级才生效：
                 // 避免启动/卡顿恢复阶段的偏小 EMA 把正常帧误判为短间隔而削减生成，同时也能压住
                 // 单帧抖动放大出的 n+1（如 30fps→144fps 抖动到 36ms 时 floor(36/6.94)=5 的多余帧）。
-                double capBasis = renderNs;
-                if (sc->phaseEmaSamples >= 16 && sc->phaseEmaNs > renderNs * 0.5)
-                    capBasis = std::min(renderNs, sc->phaseEmaNs);
+                double capBasis = schedNs;
+                if (sc->phaseEmaSamples >= 16 && sc->phaseEmaNs > schedNs * 0.5)
+                    capBasis = std::min(schedNs, sc->phaseEmaNs);
                 const int intervalCap = (int)std::floor(capBasis / targetNs + 1e-6);
                 const int cap = std::max(gmin, intervalCap);
                 if (n > cap) {
@@ -867,7 +971,7 @@ static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock:
                     bool strictly = true;
                     const int off = cnt - n;
                     for (int i = 0; i < n; ++i) {
-                        double t = (pts[off + i] - prevContent) / renderNs;
+                        double t = (pts[off + i] - prevContent) / schedNs;
                         if (t <= 1e-6) t = 1e-6;
                         if (t >= 1.0 - 1e-6) t = 1.0 - 1e-6;
                         if (i && t <= chosen[i - 1] + 1e-6) strictly = false;
@@ -875,6 +979,7 @@ static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock:
                     }
                     if (!strictly) for (int i = 0; i < n; ++i) chosen[i] = (float)(i + 1) / (float)(n + 1);
                 } else for (int i = 0; i < n; ++i) chosen[i] = (float)(i + 1) / (float)(n + 1);
+                } // !phasePassthrough
             }
         }
         dbgQueue = sc->pendingDepth.load(std::memory_order_relaxed);
@@ -884,6 +989,12 @@ static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock:
             for (int i = 0; i < n; ++i) chosen[i] = (float)(i + 1) / (float)(n + 1);
             sc->phaseNextGridNs = (double)sc->phaseContentNs + targetNs;
         }
+        if (minBlocked) {
+            n = 0;
+            sc->phaseAcc = 0.0;
+            sc->phaseNextGridNs = (double)sc->phaseContentNs + targetNs;
+        }
+        dbgPass = sc->phasePassthrough;
     }
     for (int i = 0; i < n && i < FX_MAX_OUTPUTS; ++i) p.times[i] = chosen[i];
     dbgAcc = sc->phaseAcc;
@@ -892,8 +1003,9 @@ static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock:
     static std::atomic<uint64_t> planDbg{0};
     uint64_t pd = ++planDbg;
     if (g_global->cfg.fpsDebug && (pd <= 10 || pd % 120 == 0)) {
-        FXLOG("fpsplan n=%d raw=%.2fms block=%.2fms render=%.2fms acc=%.3f grid=%llu/%llu lateCuts=%llu queue=%u", n, dbgRaw / 1e6, dbgBlock / 1e6, (dbgRaw - dbgBlock) / 1e6, dbgAcc,
-              (unsigned long long)dbgHits, (unsigned long long)(dbgHits + dbgFallbacks), (unsigned long long)sc->phaseLateDrops, dbgQueue);
+        FXLOG("fpsplan n=%d raw=%.2fms block=%.2fms render=%.2fms acc=%.3f grid=%llu/%llu lateCuts=%llu queue=%u pass=%d minfps=%d", n, dbgRaw / 1e6, dbgBlock / 1e6, (dbgRaw - dbgBlock) / 1e6, dbgAcc,
+              (unsigned long long)dbgHits, (unsigned long long)(dbgHits + dbgFallbacks), (unsigned long long)sc->phaseLateDrops, dbgQueue,
+              (int)dbgPass, (int)minBlocked);
     }
     p.genCount = n;
     p.usePhases = true;
@@ -1194,7 +1306,7 @@ static bool fxCreateStream(FxDevice* d, FxSwapchain* sc) {
     cfg.algorithm = FXRT_FLOW;
     cfg.shaderVariant = g_global->cfg.performance ? FXRT_PERFORMANCE
                       : (g_global->cfg.balanced ? FXRT_BALANCED : FXRT_STANDARD);
-    cfg.options = FXRT_TIMING | (g_global->cfg.halfFlow ? FXRT_HALF_FLOW : 0) |
+    cfg.options = (g_global->cfg.timing ? FXRT_TIMING : 0) | (g_global->cfg.halfFlow ? FXRT_HALF_FLOW : 0) |
                   (colorMode == 1 ? FXRT_SCRGB : 0) | (colorMode == 2 ? FXRT_HDR10_PQ : 0) |
                   (bgraOut ? FXRT_BGRA_OUTPUT : 0);
     // 显存预算：FRAYXEL_BUDGET_MB>0 时直接使用；否则自动取 VK_EXT_memory_budget 的 heap0 budget 的 1/6（限制 Frayxel 图像预算）。
@@ -2603,7 +2715,9 @@ static bool fxTimesUniform(const float* t, int n) {
 }
 
 static bool fxRecordJob(FxSwapchain* sc, const FxSwapchain::Job& job, const uint32_t* genIndices,
-                        VkSemaphore appWait, VkResult* outSubmit, bool* outFenceReady = nullptr) {
+                        VkSemaphore appWait, VkResult* outSubmit, bool* outFenceReady = nullptr,
+                        bool* outRecordFailed = nullptr, bool* outRecordAccepted = nullptr,
+                        int* outRecordStatus = nullptr) {
     FxDevice* d = sc->d;
     FxStream& s = sc->stream;
     const uint32_t curSlot = job.slot;
@@ -2614,19 +2728,27 @@ static bool fxRecordJob(FxSwapchain* sc, const FxSwapchain::Job& job, const uint
     VkImage appImage = sc->images[curSwIdx];
     *outSubmit = VK_SUCCESS;
     if (outFenceReady) *outFenceReady = false;
+    if (outRecordFailed) *outRecordFailed = false;
+    if (outRecordAccepted) *outRecordAccepted = false;
+    if (outRecordStatus) *outRecordStatus = FXRT_FAILED;
 
+    auto failEarly = [&](int code) {
+        if (outRecordFailed) *outRecordFailed = true;
+        if (outRecordStatus) *outRecordStatus = code;
+        return false;
+    };
     VkResult wf = d->waitForFences(d->device, 1, &s.fence[curSlot], VK_TRUE, 5'000'000'000ull);
     if (wf != VK_SUCCESS) {
         FXLOG("async record wait fence failed %d; dropping job", (int)wf);
         *outSubmit = wf;
-        return false;
+        return failEarly(FXRT_FAILED);
     }
     if (d->resetFences) {
         VkResult rr = d->resetFences(d->device, 1, &s.fence[curSlot]);
         if (rr != VK_SUCCESS) {
             FXLOG("async record reset fence failed %d", (int)rr);
             *outSubmit = rr;
-            return false;
+            return failEarly(FXRT_FAILED);
         }
     }
     if (outFenceReady) *outFenceReady = true;
@@ -2635,7 +2757,7 @@ static bool fxRecordJob(FxSwapchain* sc, const FxSwapchain::Job& job, const uint
     VkCommandBuffer cmd = s.cmd[curSlot];
     VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (d->beginCommandBuffer(cmd, &cbi) != VK_SUCCESS) return false;
+    if (d->beginCommandBuffer(cmd, &cbi) != VK_SUCCESS) return failEarly(FXRT_FAILED);
 
     const bool directOut = sc->directOutput && genCount > 0;
     const bool directIn = sc->directCurrent && !s.blitIn;
@@ -2730,6 +2852,8 @@ static bool fxRecordJob(FxSwapchain* sc, const FxSwapchain::Job& job, const uint
     };
     if (rr != FXRT_OK && rr != FXRT_WARMUP && rr != FXRT_HISTORY_ONLY) {
         FXLOG("frayxel %s failed %d: %s", job.usePhases ? "recordPhases" : "record", rr, g_fx.api.lastError());
+        if (outRecordFailed) *outRecordFailed = true;
+        if (outRecordStatus) *outRecordStatus = rr;
     }
 
     if (directOut) {
@@ -2813,7 +2937,7 @@ static bool fxRecordJob(FxSwapchain* sc, const FxSwapchain::Job& job, const uint
 
     if (d->endCommandBuffer(cmd) != VK_SUCCESS) {
         cancelRecorded();
-        return false;
+        return failEarly(FXRT_FAILED);
     }
 
     std::vector<VkSemaphore> waits;
@@ -2832,9 +2956,18 @@ static bool fxRecordJob(FxSwapchain* sc, const FxSwapchain::Job& job, const uint
       sr = fxSubmit2(d, d->asyncQueue, cmd, waits.data(), stages.data(), (uint32_t)waits.size(),
                      signalSems, (uint32_t)(genCount + 1), s.fence[curSlot]); }
     *outSubmit = sr;
-    if (sr != VK_SUCCESS) { FXLOG("queueSubmit failed %d", (int)sr); cancelRecorded(); return false; }
-    int rsub = g_fx.api.submitted(s.stream, curSlot, s.fence[curSlot]);
-    if (rsub != FXRT_OK) FXLOG("frayxel submitted failed %d: %s", rsub, g_fx.api.lastError());
+    if (sr != VK_SUCCESS) { FXLOG("queueSubmit failed %d", (int)sr); cancelRecorded(); return failEarly(FXRT_FAILED); }
+    if (recordAccepted) {
+        int rsub = g_fx.api.submitted(s.stream, curSlot, s.fence[curSlot]);
+        if (rsub != FXRT_OK) {
+            FXLOG("frayxel submitted failed %d: %s", rsub, g_fx.api.lastError());
+            if (outRecordFailed) *outRecordFailed = true;
+            if (outRecordStatus) *outRecordStatus = rsub;
+            recordAccepted = false;
+        }
+    }
+    if (outRecordAccepted) *outRecordAccepted = recordAccepted;
+    if (outRecordStatus) *outRecordStatus = rr;
     return true;
 }
 
@@ -2842,6 +2975,8 @@ static void fxWorkerMain(FxSwapchain* sc) {
     FxDevice* d = sc->d;
     FxStream& s = sc->stream;
     fxShimBindDevice(d);
+    int failCount = 0;        // 滑动窗口内累计的 record 失败次数（60 次连续成功才清零）
+    int successStreak = 0;
     for (;;) {
         std::shared_ptr<FxSwapchain::Job> job;
         {
@@ -2852,9 +2987,23 @@ static void fxWorkerMain(FxSwapchain* sc) {
             sc->workDrainCond.notify_all();
         }
         const uint32_t curSlot = job->slot;
-        FXDIAG("worker job slot=%u gen=%d fail=%d", curSlot, job->genCount, (int)job->fail);
-        FXTRACE("worker job slot=%u gen=%d fail=%d", curSlot, job->genCount, (int)job->fail);
-        if (!job->fail) {
+        FXDIAG("worker job slot=%u gen=%d fail=%d skip=%d", curSlot, job->genCount, (int)job->fail, (int)job->skipFrayxel);
+        FXTRACE("worker job slot=%u gen=%d fail=%d skip=%d", curSlot, job->genCount, (int)job->fail, (int)job->skipFrayxel);
+        if (!job->fail && job->skipFrayxel) {
+            // Frayxel 连续失败冷却期：不碰 SDK，只消费 appSem 并转发原图呈现信号量，保证应用帧正常呈现。
+            VkPipelineStageFlags st = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            VkResult sr;
+            { std::lock_guard<std::mutex> al(d->asyncLock);
+              sr = fxSubmit2(d, d->asyncQueue, VK_NULL_HANDLE, &s.appSem[curSlot], &st, 1,
+                             &s.presentSem[curSlot][0], 1, VK_NULL_HANDLE); }
+            if (sr != VK_SUCCESS) job->fail = true;
+            job->genCount = 0;
+            job->usePhases = false;
+            job->frayxelAccepted = false;
+            failCount = 0;
+            successStreak = 0;
+            FXTRACE("worker skip Frayxel slot=%u -> %d", curSlot, (int)sr);
+        } else if (!job->fail) {
             // 生成帧图像 acquire 在 worker 线程执行（不再占用应用 present hook）：
             // 应用线程提交后立即返回；若图像暂时不可用，worker 最多占用约一个应用帧间隔轮询，
             // 拿不全时按实际拿到的数量降级（保持时间轴尾部的生成帧），避免阻塞渲染/输入线程。
@@ -2921,8 +3070,12 @@ static void fxWorkerMain(FxSwapchain* sc) {
             }
             VkResult sr = VK_SUCCESS;
             bool fenceReady = false;
-            if (!fxRecordJob(sc, *job, job->genIndices, s.appSem[curSlot], &sr, &fenceReady)) {
+            bool recordFailed = false;
+            bool accepted = false;
+            int recordStatus = FXRT_FAILED;
+            if (!fxRecordJob(sc, *job, job->genIndices, s.appSem[curSlot], &sr, &fenceReady, &recordFailed, &accepted, &recordStatus)) {
                 job->fail = true;
+                job->frayxelAccepted = false;
                 VkPipelineStageFlags fst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
                 VkResult fr;
                 VkFence failFence = fenceReady ? s.fence[curSlot] : VK_NULL_HANDLE;
@@ -2930,8 +3083,36 @@ static void fxWorkerMain(FxSwapchain* sc) {
                   fr = fxSubmit2(d, d->asyncQueue, VK_NULL_HANDLE, &s.appSem[curSlot], &fst, 1,
                                  &s.presentSem[curSlot][0], 1, failFence); }
                 FXLOG("record failed; fail-safe submit %d (fence=%p)", (int)fr, (void*)failFence);
+                ++failCount; successStreak = 0;
             } else {
-                FXTRACE("worker record ok slot=%u gen=%d", curSlot, job->genCount);
+                job->frayxelAccepted = accepted;
+                if (recordFailed) {
+                    ++failCount; successStreak = 0;
+                } else if (failCount > 0) {
+                    ++successStreak;
+                    if (successStreak >= 60) {
+                        FXLOG("Frayxel record stable after %d failure(s)", failCount);
+                        failCount = 0; successStreak = 0;
+                    }
+                }
+                FXTRACE("worker record ok slot=%u gen=%d accepted=%d failed=%d failCount=%d", curSlot, job->genCount, (int)accepted, (int)recordFailed, failCount);
+            }
+            const bool failedThisJob = recordFailed || (failCount > 0 && successStreak == 0);
+            if (failedThisJob) {
+                // 失败后立即清空 Frayxel 历史（下一帧自动预热）；短时间内累计 2 次失败则进入冷却跳过 SDK。
+                if (g_fx.api.reset) {
+                    int rr = g_fx.api.reset(s.stream);
+                    if (rr != FXRT_OK) FXLOG("Frayxel reset after failure returned %d: %s", rr, g_fx.api.lastError());
+                }
+                if (failCount >= 2) {
+                    const bool deviceLost = recordStatus == FXRT_DEVICE_LOST;
+                    const int cooldown = deviceLost ? 1000000 : 30;
+                    int prev = sc->suspendGenFrames.exchange(cooldown, std::memory_order_acq_rel);
+                    if (prev == 0)
+                        FXLOG("Frayxel record failures x%d (%s); %s generation cooldown", failCount,
+                              deviceLost ? "DEVICE_LOST" : g_fx.api.lastError(), deviceLost ? "session-long" : "30-frame");
+                    failCount = 0; successStreak = 0;
+                }
             }
         } else {
             // acquire/录制前置失败：等 appSem 信号被消费，避免挂起（发空 submit 消费 appSem 并 signal 原图 sem）
@@ -2957,11 +3138,13 @@ static void fxPresenterRetire(FxSwapchain* sc, FxStream& s) {
         uint32_t slot = *it;
         int ret = g_fx.api.retire(s.stream, slot);
         if (ret == FXRT_OK) {
-            FxRtTiming tm{}; tm.structSize = sizeof(tm);
-            while (g_fx.api.pollTiming(s.stream, &tm) == FXRT_OK) {
-                if (tm.validMask) {
-                    { static std::atomic<uint64_t> tlog{0}; uint64_t tn = ++tlog; if (tn <= 2 || (tn % 240) == 0) FXLOG("timing flow=%.3fms fusion=%.3fms", tm.flowMs, tm.fusionMs); }
-                    fxNoteTiming(sc, slot < FXRT_SLOT_COUNT ? sc->retireGen[slot] : 0, tm);
+            if (g_global->cfg.timing) {
+                FxRtTiming tm{}; tm.structSize = sizeof(tm);
+                while (g_fx.api.pollTiming(s.stream, &tm) == FXRT_OK) {
+                    if (tm.validMask) {
+                        { static std::atomic<uint64_t> tlog{0}; uint64_t tn = ++tlog; if (tn <= 2 || (tn % 240) == 0) FXLOG("timing flow=%.3fms fusion=%.3fms", tm.flowMs, tm.fusionMs); }
+                        fxNoteTiming(sc, slot < FXRT_SLOT_COUNT ? sc->retireGen[slot] : 0, tm);
+                    }
                 }
             }
             FXDIAG("retire slot=%u OK", slot);
@@ -3468,11 +3651,17 @@ static void fxPresenterMain(FxSwapchain* sc) {
                 fxNoteJobLatency(sc, latNs);
             }
             const uint32_t curSlot = item.job->slot;
-            FXDIAG("presenter job done slot=%u gen=%d fail=%d", curSlot, item.job->genCount, (int)item.job->fail);
-            sc->retireGen[curSlot] = item.job->fail ? 0 : item.job->genCount;
-            sc->retireQ.push_back(curSlot);
+            FXDIAG("presenter job done slot=%u gen=%d fail=%d accepted=%d", curSlot, item.job->genCount, (int)item.job->fail, (int)item.job->frayxelAccepted);
             {
                 std::lock_guard<std::mutex> jl(sc->jobLock);
+                if (item.job->frayxelAccepted) {
+                    sc->retireGen[curSlot] = item.job->fail ? 0 : item.job->genCount;
+                    sc->retireQ.push_back(curSlot);
+                } else {
+                    // 未向 SDK submitted（record 被拒、冷却跳过、失败回退）的 slot 不调用 retire，
+                    // 直接释放 slotBusy；命令缓冲 fence 由该 slot 下一次 worker 录制前 wait/reset。
+                    if (curSlot < FXRT_SLOT_COUNT) sc->slotBusy[curSlot] = false;
+                }
                 sc->inFlight--;
                 sc->inFlightCost -= (item.job->reservedCost > 0 ? item.job->reservedCost : (item.job->genCount + 1));
                 if (sc->inFlightCost < 0) sc->inFlightCost = 0;
@@ -3734,12 +3923,7 @@ static VkResult myQueuePresentKHR_Sync(VkQueue queue, const VkPresentInfoKHR* in
     bool syncDeadline = false;
     double syncTargetNs = 0.0;
     if (sc->active && sc->stream.valid && maxMult >= 2) {
-        if (sc->lastArrival.time_since_epoch().count() != 0) {
-            double dt = std::chrono::duration<double, std::nano>(nowT - sc->lastArrival).count();
-            if (dt > 1000.0 && dt < 1'000'000'000.0)
-                sc->intervalNs = sc->intervalNs <= 0.0 ? dt : (sc->intervalNs * 0.9 + dt * 0.1);
-        }
-        sc->lastArrival = nowT;
+        fxUpdateSourceInterval(sc, nowT);
         FxFramePlan fp = fxPlanFrame(sc, nowT);
         genCount = fp.genCount; rate = fp.rate; outMask = fp.outMask; usePhases = fp.usePhases;
         std::memcpy(phaseTimes, fp.times, sizeof(phaseTimes));
@@ -4266,10 +4450,26 @@ static VkResult myQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
     uint32_t outMask = 0;
     bool usePhases = false;
     float phaseTimes[FX_MAX_OUTPUTS]{};
+    fxUpdateSourceInterval(sc, nowT);
     {
         FxFramePlan fp = fxPlanFrame(sc, nowT);
         genCount = fp.genCount; rate = fp.rate; outMask = fp.outMask; usePhases = fp.usePhases;
         std::memcpy(phaseTimes, fp.times, sizeof(phaseTimes));
+    }
+    bool cooldown = false;
+    {
+        int sf = sc->suspendGenFrames.load(std::memory_order_acquire);
+        if (sf > 0) {
+            cooldown = true;
+            int nf = sf - 1;
+            if (nf <= 0) {
+                sc->suspendGenFrames.store(0, std::memory_order_release);
+                FXLOG("Frayxel failure cooldown finished; resuming generation");
+            } else {
+                sc->suspendGenFrames.store(nf, std::memory_order_release);
+            }
+            genCount = 0; rate = 2; outMask = 0; usePhases = false;
+        }
     }
     const uint32_t reported = (uint32_t)(genCount + 1);
 
@@ -4353,12 +4553,6 @@ static VkResult myQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
 
     FxStream& s = sc->stream;
     if (sc->appQueue == VK_NULL_HANDLE) sc->appQueue = queue;
-    if (sc->lastArrival.time_since_epoch().count() != 0) {
-        double dt = std::chrono::duration<double, std::nano>(nowT - sc->lastArrival).count();
-        if (dt > 1000.0 && dt < 1'000'000'000.0)
-            sc->intervalNs = sc->intervalNs <= 0.0 ? dt : (sc->intervalNs * 0.9 + dt * 0.1);
-    }
-    sc->lastArrival = nowT;
     if (genCount == 0) ++sc->zeroGenStreak; else sc->zeroGenStreak = 0;
 
     // 零生成帧快路径：应用帧率明显高于目标 FPS（intervalNs < 0.95*目标周期）且连续 N 帧
@@ -4437,6 +4631,7 @@ static VkResult myQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
     job.arrival = nowT;
     job.timestampNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(nowT.time_since_epoch()).count();
     job.resetBefore = resetBefore;
+    job.skipFrayxel = cooldown;
     job.intervalSnapNs = sc->intervalNs;
     job.acqBudgetNs = std::clamp<double>((sc->intervalNs > 0.0 ? sc->intervalNs : 6'000'000.0), 2'000'000.0, 33'000'000.0);
     job.deadline = false;
