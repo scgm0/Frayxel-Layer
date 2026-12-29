@@ -4244,11 +4244,16 @@ static bool fxPresentChainAsyncSupported(const VkPresentInfoKHR* info, uint32_t*
             case VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR:
             case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR:
             case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR:
+                // 这些结构类型只是白名单放行，绝不能按 VkPresentTimingsInfoEXT 解释其字段；
+                // 之前把 PRESENT_TIMINGS_INFO_EXT 与它们合并进同一 case 块，导致含 LSFGVK 查询
+                // （MangoHud）的 present pNext 被误读 swapchainCount/pTimingInfos 而崩溃。
+                known = true;
+                break;
             case VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT: {
                 // 我们只深拷贝 pTimingInfos[0] 且清空其 pNext；嵌套扩展无法安全异步转发 -> 回退同步原链。
                 auto* pt = static_cast<const VkPresentTimingsInfoEXT*>(p);
                 bool nestedUnknown = false;
-                if (pt && pt->pTimingInfos) {
+                if (pt->pTimingInfos) {
                     for (uint32_t i = 0; i < pt->swapchainCount; ++i) {
                         if (pt->pTimingInfos[i].pNext) {
                             nestedUnknown = true;
