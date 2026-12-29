@@ -1407,10 +1407,11 @@ static bool fxCreateStream(FxDevice* d, FxSwapchain* sc) {
         return failStream();
     }
     if (s.hdrColor) {
-        uint32_t flags = 0;
+        uint32_t flags = 0, outFlagsH = 0;
         int qr = g_fx.api.queryFormat ? g_fx.api.queryFormat(s.stream, (uint32_t)fxFmt, &flags) : FXRT_UNSUPPORTED;
-        if (qr != FXRT_OK || (flags & (FX_FORMAT_INPUT | FX_FORMAT_OUTPUT)) != (FX_FORMAT_INPUT | FX_FORMAT_OUTPUT)) {
-            FXLOG("HDR format %d rejected by stream (query=%d flags=0x%x); fallback SDR", (int)fxFmt, qr, flags);
+        int qro = g_fx.api.queryFormat ? g_fx.api.queryFormat(s.stream, (uint32_t)outFmt, &outFlagsH) : FXRT_UNSUPPORTED;
+        if (qr != FXRT_OK || !(flags & FX_FORMAT_INPUT) || qro != FXRT_OK || !(outFlagsH & FX_FORMAT_OUTPUT)) {
+            FXLOG("HDR format %d rejected by stream (query=%d flags=0x%x, out query=%d flags=0x%x); fallback SDR", (int)fxFmt, qr, flags, qro, outFlagsH);
             g_fx.api.destroy(s.stream); s.stream = nullptr;
             // 回退 SDR 重建
             cfg.options &= ~(uint32_t)(FXRT_SCRGB | FXRT_HDR10_PQ);
@@ -1420,10 +1421,16 @@ static bool fxCreateStream(FxDevice* d, FxSwapchain* sc) {
         }
     }
     if (!s.hdrColor && g_fx.api.queryFormat) {
-        uint32_t flags = 0;
-        int qr = g_fx.api.queryFormat(s.stream, (uint32_t)fxFmt, &flags);
-        if (qr != FXRT_OK || (flags & (FX_FORMAT_INPUT | FX_FORMAT_OUTPUT)) != (FX_FORMAT_INPUT | FX_FORMAT_OUTPUT)) {
-            FXLOG("SDR format %d rejected by stream (query=%d flags=0x%x); layer inactive for this swapchain", (int)fxFmt, qr, flags);
+        // 输入格式与内部输出格式可能不同：BGRA8 交换链在未启用 BGRA_OUTPUT 时，Frayxel 输入为 BGRA8（只需 INPUT），
+        // 输出为 RGBA8（需要 INPUT|OUTPUT）。分别查询，避免把 BGRA8 输出能力误套到内部 RGBA8 输出上。
+        uint32_t inFlags = 0, outFlags = 0;
+        int qrIn = g_fx.api.queryFormat(s.stream, (uint32_t)fxFmt, &inFlags);
+        int qrOut = g_fx.api.queryFormat(s.stream, (uint32_t)outFmt, &outFlags);
+        const bool inOk = qrIn == FXRT_OK && (inFlags & FX_FORMAT_INPUT);
+        const bool outOk = qrOut == FXRT_OK && (outFlags & FX_FORMAT_OUTPUT);
+        if (!inOk || !outOk) {
+            FXLOG("SDR format %d rejected by stream (in query=%d flags=0x%x, out format %d query=%d flags=0x%x); layer inactive for this swapchain",
+                  (int)fxFmt, qrIn, inFlags, (int)outFmt, qrOut, outFlags);
             return failStream();
         }
     }
@@ -1520,6 +1527,7 @@ static bool fxCreateStream(FxDevice* d, FxSwapchain* sc) {
 // ---- Loader chain hooks ----
 static VkResult myCreateInstance(const VkInstanceCreateInfo* info, const VkAllocationCallbacks* alloc, VkInstance* instance);
 static VkResult myCreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo* info, const VkAllocationCallbacks* alloc, VkDevice* device);
+static void fxPublishInactiveStats();
 static VkResult myCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* info, const VkAllocationCallbacks* alloc, VkSwapchainKHR* sc);
 static void myDestroySwapchainKHR(VkDevice device, VkSwapchainKHR sc, const VkAllocationCallbacks* alloc);
 static VkResult myGetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice phys, uint32_t qf, VkSurfaceKHR surf, VkBool32* supported);
@@ -2685,12 +2693,15 @@ static VkResult myCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInf
         if (sc->async) FXLOG("async presenter enabled for swapchain (queue family=%u idx=%u)", d->asyncFamily, d->asyncIndex);
     } else if (fallbackOriginal) {
         sc->active = false;
+        fxPublishInactiveStats();
         FXLOG("swapchain recreated with original app usage/images/present mode; layer passthrough for this swapchain");
     } else if (!layerUsable) {
         sc->active = false;
+        fxPublishInactiveStats();
         FXLOG("layer inactive for this swapchain (preflight failed or unsupported usage/format/extent); passthrough");
     } else {
         sc->active = false;
+        fxPublishInactiveStats();
         FXLOG("stream creation failed; attempting restore original app swapchain request");
         const bool modeChanged = info.presentMode != origInfo->presentMode || fifoDynamic || fifoLatest || fifoToMailbox ||
                                  info.imageUsage != origInfo->imageUsage || info.minImageCount != origInfo->minImageCount;
@@ -2749,11 +2760,13 @@ static void myDestroySwapchainKHR(VkDevice device, VkSwapchainKHR sc, const VkAl
         g_global->swapchains.erase(it);
     }
     FxDevice* d = s->d;
+    const bool wasActive = s->active;
     fxStopThreads(s);
     if (d) fxDestroyStream(d, s);
     if (d && d->deviceWaitIdle) d->deviceWaitIdle(d->device);
     if (d && d->destroyFence) for (auto& f : s->presentFences) if (f) d->destroyFence(d->device, f, nullptr);
     if (d && d->destroySwapchain) d->destroySwapchain(device, sc, alloc);
+    if (wasActive) fxPublishInactiveStats();
     delete s;
 }
 
@@ -2772,10 +2785,12 @@ struct FxLatencyMetrics {
 static void fxWriteStats(const char* path, double appFps, double outFps, int mult, bool active,
                          const FxLatencyMetrics* lm = nullptr) {
     if (!path || !*path) return;
+    static std::mutex writeMtx;
+    std::lock_guard<std::mutex> wlk(writeMtx);
     char buf[512];
     int n = snprintf(buf, sizeof(buf),
-                     "app_fps=%.2f\ntotal_fps=%.2f\nmultiplier=%d\nactive=%d\n",
-                     appFps, outFps, mult, (int)active);
+                     "app_fps=%.2f\ntotal_fps=%.2f\nmultiplier=%d\nactive=%d\nupdated_unix=%lld\n",
+                     appFps, outFps, mult, (int)active, (long long)time(nullptr));
     if (lm && n >= 0 && (size_t)n < sizeof(buf)) {
         int m = snprintf(buf + n, sizeof(buf) - (size_t)n,
                          "hook_block_ms=%.3f\nlatency_ms=%.3f\nqueue_depth=%u\nqueue_depth_max=%u\n"
@@ -2808,6 +2823,14 @@ struct FxStatsWritePending {
     FxLatencyMetrics lm{};
 };
 static FxStatsWritePending g_statsWrite;
+
+static void fxPublishInactiveStats() {
+    if (!g_global) return;
+    std::string path = g_global->cfg.statsFile;
+    if (path.empty()) return;
+    FxLatencyMetrics zero{};
+    fxWriteStats(path.c_str(), 0.0, 0.0, 0, false, &zero);
+}
 
 static void fxQueueStatsWrite(const char* path, double appFps, double outFps, int mult, bool active,
                               const FxLatencyMetrics& lm) {
@@ -5424,6 +5447,7 @@ VkResult vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* pVers
         g_global = new FxLayerGlobal();
         g_global->cfg = FxLayerConfig::load();
         if (!g_global->cfg.enabled) {
+            fxPublishInactiveStats();
             if (g_global->cfg.gamescopePassive)
                 FXLOG("layer negotiated: disabled inside gamescope process (FRAYXEL_GAMESCOPE=1 passive; inner game gets the layer)");
             else
