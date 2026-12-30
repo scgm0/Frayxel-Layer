@@ -203,9 +203,10 @@ struct FxLayerConfig {
     int fpsMaxMult = 0;       // FRAYXEL_FPS_MAX_MULT：自适应补帧时每对应用帧最多生成帧数（0=mult）
     bool fpsPhases = true;    // FRAYXEL_FPS_PHASES=0 禁用任意时刻相位调度（即使库支持也走旧整数控制器）
     bool fpsDebug = false;    // FRAYXEL_FPS_DEBUG=1
-    double minFps = 0.0;      // FRAYXEL_MIN_FPS：源帧率低于该值时暂停生成（0=关闭，滞回恢复 0.9×floor）
+    double minFps = 0.0;      // FRAYXEL_MIN_FPS：源帧率低于该值时暂停生成（0=关闭；恢复阈值间隔 <=0.9×floor，即源帧率>=N/0.9）
     bool timing = true;       // FRAYXEL_TIMING=0 关闭 GPU timing 查询（同时停用基于实测的 costBudget）
     bool gpuGovernor = false; // FRAYXEL_GPU_GOVERNOR=1：基于 fence 延迟的闭环降载（默认关闭，需实测后开启）
+    bool arrivalHold = false; // FRAYXEL_ARRIVAL_HOLD=1：按到达时刻均匀铺开本 pair 输出（afmf-linux 式 pacing，默认关）
     std::string statsFile = "/tmp/frayxel_stats.txt"; // FRAYXEL_STATS_FILE
     int displayHz = 0;        // FRAYXEL_DISPLAY_HZ：可选显示器刷新率（节拍兼容提示；整除目标时启用 presenter deadline）
     bool displayHzAuto = false; // FRAYXEL_DISPLAY_HZ=auto：由 present fence 完成间隔自动估计刷新率（实验性）
@@ -262,6 +263,8 @@ struct FxLayerConfig {
         else if (c.performance && !getenv("FRAYXEL_HALF_FLOW")) c.halfFlow = true;
         if (const char* e = getenv("FRAYXEL_ASYNC")) c.async = !(e && *e && strcmp(e, "0") == 0);
         if (const char* e = getenv("FRAYXEL_PACING")) c.pacing = !(e && *e && strcmp(e, "0") == 0);
+        if (const char* e = getenv("FRAYXEL_ARRIVAL_HOLD"))
+            c.arrivalHold = e && *e && strcmp(e, "0") != 0 && strcmp(e, "false") != 0 && strcmp(e, "off") != 0;
         if (const char* e = getenv("FRAYXEL_SYNC2")) c.sync2 = !(e && *e && strcmp(e, "0") == 0);
         if (const char* e = getenv("FRAYXEL_FIFO_LATEST_READY")) {
             c.fifoLatest = !(e && *e && strcmp(e, "0") == 0);
@@ -533,7 +536,9 @@ struct FxSwapchain {
         uint32_t slot = 0;
         uint64_t frameId = 0;
         std::chrono::steady_clock::time_point arrival{};
-        double holdNs = 0.0;          // 原帧呈现前的 pacing 等待（非 FIFO 呈现模式用）
+        double holdNs = 0.0;          // 原帧呈现前的 pacing 等待 / arrival-hold 的每输出间隔
+        double plannedHoldNs = 0.0;   // plan 的 hold（governor 前）
+        int plannedN = 0;             // plan 的 genCount（governor 前）
         uint64_t timestampNs = 0;
         bool genOk = false;
         bool fail = false;            // worker 提交失败，presenter 跳过
@@ -591,8 +596,9 @@ struct FxSwapchain {
     int64_t gpuDelaySamples = 0;
     int gpuGovLateStreak = 0;           // 连续 >1.5×frame 样本数（presenter 线程独占）
     int gpuGovEarlyStreak = 0;          // 连续 <0.75×frame 样本数（presenter 线程独占）
-    std::atomic<int> gpuGovStage{0};    // 0=正常, 1=每2对生成, 2=每3对生成（hook 读取）
-    std::atomic<uint64_t> gpuGovPair{0};// hook 读取/递增生成对计数
+    std::atomic<int> gpuGovStage{0};    // 0=正常, 1=生成约减半, 2=生成约 1/3（hook 读取）
+    std::atomic<uint64_t> gpuGovPair{0};// hook 递增生成对计数（保留）
+    double govAcc = 0.0;                // governor 生成数比例分配的累计余量（hook 线程独占）
     std::atomic<double> gpuDelayMs{0.0};// 最近 GPU fence 延迟 EMA（ms，stats 读取）
     std::atomic<double> gpuFrameNs{16'666'667.0}; // 当前调度帧周期（ns，hook 更新，presenter 读）
     std::atomic<double> timingFlowMs{0.0};      // 最近一次 timing flow 耗时（ms）
@@ -626,6 +632,9 @@ struct FxSwapchain {
     double presentDueNextNs = 0.0;
     bool presentDueInit = false;
     std::atomic<uint64_t> presentLateSlots{0}; // deadline 网格因迟到跳过的空槽计数（诊断）
+    uint64_t presentSoftSkip = 0;       // 落后>2T 时软对齐吸收的槽位（presenter 线程，避免积累大跳）
+    uint64_t softAlignCount = 0;        // 软对齐次数（presenter 线程，trace 限频）
+    double arrivalHoldNextNs = 0.0;     // arrival-relative 模式的下一输出 due（presenter 线程）
     std::atomic<uint64_t> presentOverdue{0};   // 已排定时刻晚于目标周期 >1.1T 才呈现的帧数（真实呈现滞后反馈）
     double syncDueNextNs = 0.0;    // 同步路径 deadline 网格（由 sc->mtx 保护）
     bool syncDueInit = false;
@@ -732,8 +741,10 @@ static void fxUpdateSourceInterval(FxSwapchain* sc, const std::chrono::steady_cl
         }
     }
     sc->lastArrival = nowT;
-    const double tf = g_global->cfg.fpsTarget > 0 ? (1e9 / (double)g_global->cfg.fpsTarget)
-        : std::clamp(sc->intervalNs > 0.0 ? sc->intervalNs : 16'666'667.0, 4'000'000.0, 100'000'000.0);
+    // GPU governor 的参考帧周期取实际应用帧间隔 EMA（afmf-linux 的 frame_ms_ema），
+    // 目标 FPS 模式下它可能远小于实际间隔（如目标 144 / 实际 40-53 fps），固定用目标周期会高估 delay 比例。
+    const double tf = sc->intervalNs > 0.0 ? std::clamp(sc->intervalNs, 4'000'000.0, 100'000'000.0)
+        : (g_global->cfg.fpsTarget > 0 ? (1e9 / (double)g_global->cfg.fpsTarget) : 16'666'667.0);
     sc->gpuFrameNs.store(tf, std::memory_order_relaxed);
 }
 
@@ -742,6 +753,7 @@ struct FxFramePlan {
     int rate = 2;
     uint32_t outMask = 0;
     bool usePhases = false;
+    double holdNs = 0.0;   // schedNs/(genCount+1)：afmf-linux 式均匀铺开间隔（arrival-hold/deadline 用）
     float times[FX_MAX_OUTPUTS] = {};
 };
 static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock::time_point& nowT) {
@@ -751,7 +763,8 @@ static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock:
     if (c.minFps > 0.0) {
         std::lock_guard<std::mutex> pl(sc->phaseMtx);
         const double floorPeriod = 1e9 / c.minFps;
-        const double recoverPeriod = floorPeriod / 0.9; // 恢复到 >0.9×N fps（间隔 < floorPeriod/0.9）才解除暂停
+        // 与 afmf-linux 对齐：源间隔 <= 0.9*floor（源帧率 >= N/0.9≈1.11N）才解除暂停。
+        const double recoverPeriod = floorPeriod * 0.9;
         if (sc->intervalNs > 0.0) {
             if (!sc->minFpsBlocked && sc->intervalNs > floorPeriod) {
                 sc->minFpsBlocked = true;
@@ -761,7 +774,7 @@ static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock:
                     FXLOG("FRAYXEL_MIN_FPS=%.1f: source %.2fms > floor %.2fms; pausing generation", c.minFps, sc->intervalNs / 1e6, floorPeriod / 1e6);
             } else if (sc->minFpsBlocked && sc->intervalNs < recoverPeriod) {
                 sc->minFpsBlocked = false;
-                FXLOG("FRAYXEL_MIN_FPS=%.1f: source %.2fms < recover %.2fms (%.1f%% of floor); resuming generation",
+                FXLOG("FRAYXEL_MIN_FPS=%.1f: source %.2fms < recover %.2fms (source >= %.2fx floor); resuming generation",
                       c.minFps, sc->intervalNs / 1e6, recoverPeriod / 1e6, 100.0 * floorPeriod / recoverPeriod);
             }
         }
@@ -803,6 +816,7 @@ static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock:
     }
     const uint64_t nowNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(nowT.time_since_epoch()).count();
     const double targetNs = 1e9 / (double)c.fpsTarget;
+    double planSchedNs = 0.0;   // 钳制后的本帧调度间隔（跨作用域供 hold 计算）
     int n = 0;
     float chosen[FX_MAX_OUTPUTS] = {};
     double dbgRaw = 0.0, dbgBlock = 0.0, dbgAcc = 0.0;
@@ -859,6 +873,7 @@ static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock:
             const bool pause = renderNs > 250'000'000.0;
             const bool hitch = !pause && hitchLimitNs > 0.0 && renderNs > hitchLimitNs;
             double schedNs = hitch ? hitchLimitNs : renderNs;
+            planSchedNs = schedNs;
             if (hitch) {
                 static std::atomic<uint64_t> hlog{0};
                 uint64_t hn = ++hlog;
@@ -987,8 +1002,10 @@ static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock:
                 // 上限基准用 min(renderNs, EMA 间隔)，但 EMA 需积累足够样本且与当前帧同一量级才生效：
                 // 避免启动/卡顿恢复阶段的偏小 EMA 把正常帧误判为短间隔而削减生成，同时也能压住
                 // 单帧抖动放大出的 n+1（如 30fps→144fps 抖动到 36ms 时 floor(36/6.94)=5 的多余帧）。
+                // 卡顿帧 schedNs 被钳到 50ms 时若仍以 schedNs 为准，intervalCap 会放宽到 5 以上，
+                // 造成一次生成 5 张并耗尽图像预算；EMA 样本足够后始终用 min(schedNs, EMA) 作为基准。
                 double capBasis = schedNs;
-                if (sc->phaseEmaSamples >= 16 && sc->phaseEmaNs > schedNs * 0.5)
+                if (sc->phaseEmaSamples >= 16 && sc->phaseEmaNs > 0.0)
                     capBasis = std::min(schedNs, sc->phaseEmaNs);
                 const int intervalCap = (int)std::floor(capBasis / targetNs + 1e-6);
                 const int cap = std::max(gmin, intervalCap);
@@ -1043,13 +1060,20 @@ static FxFramePlan fxPlanFrame(FxSwapchain* sc, const std::chrono::steady_clock:
     p.usePhases = true;
     p.rate = 2; // 仅占位：phases 调用必须把 input.multiplier/outputMask 置 0
     p.outMask = (n > 0) ? ((1u << n) - 1u) : 0u;
+    if (c.pacing) {
+        double h = 0.0;
+        double baseNs = planSchedNs; // 钳制后的调度间隔（卡顿帧用 hitchLimit，不放大 hold）
+        if (baseNs <= 0.0 && c.fpsTarget > 0) baseNs = 1e9 / (double)c.fpsTarget;
+        if (baseNs > 0.0) h = baseNs / (double)(n + 1);
+        if (h > 0.0) p.holdNs = std::clamp(h, 500'000.0, 40'000'000.0);
+    }
     g_global->fpsGenCount = (uint32_t)n;
     g_global->fpsMultiplier = n + 1;
     return p;
 }
 
 // FRAYXEL_GPU_GOVERNOR：按 GPU fence 延迟闭环降载（参考 afmf-linux governor）。
-// stage0 正常；stage1 每 2 对只生成 1 对；stage2 每 3 对只生成 1 对；未选中的对置零生成但保留历史更新。
+// stage0 正常；stage1 每对生成数约减半、stage2 约减到 1/3；按累计余量分配，避免整对跳过造成生成节奏大幅抖动。
 // 显式 FRAYXEL_FPS_MIN_MULT 下限优先（genCount<=gmin 不跳过）。
 static void fxApplyGpuGovernor(FxSwapchain* sc, FxFramePlan& p) {
     const FxLayerConfig& c = g_global->cfg;
@@ -1059,10 +1083,15 @@ static void fxApplyGpuGovernor(FxSwapchain* sc, FxFramePlan& p) {
     const int maxMult = sc->stream.valid ? sc->stream.multiplier : c.multiplier;
     const int gmin = std::clamp(c.fpsMinMult, 0, std::min(maxMult - 1, (int)FX_MAX_OUTPUTS));
     if (p.genCount <= gmin) return;
-    const uint64_t divisor = stage >= 2 ? 3 : 2;
-    const uint64_t pair = sc->gpuGovPair.fetch_add(1, std::memory_order_relaxed) + 1;
-    if ((pair % divisor) == 0) return; // 选中的对保持原生成数
-    const int newGen = gmin;
+    sc->gpuGovPair.fetch_add(1, std::memory_order_relaxed);
+    const double factor = (stage >= 2) ? (1.0 / 3.0) : 0.5;
+    sc->govAcc += (double)p.genCount * factor;
+    int newGen = (int)std::floor(sc->govAcc + 1e-6);
+    if (newGen < gmin) newGen = gmin;
+    if (newGen > p.genCount) newGen = p.genCount;
+    sc->govAcc -= (double)std::max(newGen, 0);
+    if (sc->govAcc < -2.0) sc->govAcc = -2.0;
+    if (newGen >= p.genCount) return;
     p.genCount = newGen;
     p.outMask = (newGen > 0) ? ((1u << newGen) - 1u) : 0u;
     p.rate = newGen + 1; if (p.rate < 2) p.rate = 2;
@@ -3843,13 +3872,27 @@ static void fxPresenterMain(FxSwapchain* sc) {
                         sc->presentDueInit = true;
                         sc->presentDueNextNs = (double)job->timestampNs;
                     }
-                    if (sc->presentDueNextNs < nowNs - targetNs) {
+                    if (g_global->cfg.arrivalHold) {
+                        // afmf-linux 式 arrival-relative：每对从到达时刻重新锚定，不累计跨 job 全局网格
+                        sc->arrivalHoldNextNs = std::max((double)job->timestampNs, nowNs - targetNs);
+                    } else if (sc->presentDueNextNs < nowNs - targetNs) {
                         double missed = std::floor((nowNs - targetNs - sc->presentDueNextNs) / targetNs) + 1.0;
                         if (missed < 1.0) missed = 1.0;
-                        sc->presentDueNextNs += missed * targetNs;
-                        const uint64_t lateTotal = sc->presentLateSlots.fetch_add((uint64_t)missed, std::memory_order_relaxed) + (uint64_t)missed;
-                        FXTRACE("deadline skip %.2f ms slots=%llu total=%llu", missed * targetNs / 1e6,
-                                (unsigned long long)missed, (unsigned long long)lateTotal);
+                        if (missed > 2.0) {
+                            // 落后超过两个周期：软对齐到当前时刻，吸收空槽计入诊断，避免之后一次性大跳
+                            sc->presentDueNextNs = nowNs - targetNs;
+                            uint64_t soft = sc->presentSoftSkip + (uint64_t)missed;
+                            sc->presentSoftSkip = soft;
+                            ++sc->softAlignCount;
+                            if ((sc->softAlignCount % 64) == 0)
+                                FXTRACE("deadline soft align %.2f ms slots=%llu total=%llu",
+                                        missed * targetNs / 1e6, (unsigned long long)missed, (unsigned long long)soft);
+                        } else {
+                            sc->presentDueNextNs += missed * targetNs;
+                            const uint64_t lateTotal = sc->presentLateSlots.fetch_add((uint64_t)missed, std::memory_order_relaxed) + (uint64_t)missed;
+                            FXTRACE("deadline skip %.2f ms slots=%llu total=%llu", missed * targetNs / 1e6,
+                                    (unsigned long long)missed, (unsigned long long)lateTotal);
+                        }
                     }
                     // 限制网格超前量：连续 deadline 网格按整数槽消费 (n+1)T，而真实应用间隔可能是
                     // 非整数槽（30fps→144fps: 4.8 槽）；n=4 作业会每次多消耗 0.2 槽，累计正偏置使
@@ -3881,21 +3924,31 @@ static void fxPresenterMain(FxSwapchain* sc) {
                     it.timed = timed;
                     pending.push_back(std::move(it));
                 };
+                const bool arrivalTimed = timedJob && g_global->cfg.arrivalHold;
+                if (arrivalTimed && sc->arrivalHoldNextNs < fxSteadyNs() - targetNs)
+                    sc->arrivalHoldNextNs = fxSteadyNs() - targetNs;
+                auto nextDue = [&]() -> double {
+                    if (arrivalTimed) {
+                        // arrival-relative 均匀铺开：每个输出间隔 job.holdNs（= 到达间隔/(n+1)）
+                        const double h = std::clamp(job->holdNs > 0.0 ? job->holdNs : targetNs, 500'000.0, 40'000'000.0);
+                        const double due = sc->arrivalHoldNextNs;
+                        sc->arrivalHoldNextNs = due + h;
+                        return due;
+                    }
+                    const double due = sc->presentDueNextNs;
+                    sc->presentDueNextNs += targetNs;
+                    return due;
+                };
                 if (!job->fail && job->genCount > 0 && (job->presentSemValid || job->useAcquireSemForGen)) {
                     for (int j = 0; j < job->genCount; ++j) {
-                        if (timedJob) {
-                            addItem(j, false, sc->presentDueNextNs, true);
-                            sc->presentDueNextNs += targetNs;
-                        } else {
-                            addItem(j, false, 0.0, false);
-                        }
+                        if (timedJob) addItem(j, false, nextDue(), true);
+                        else addItem(j, false, 0.0, false);
                     }
                 }
                 double realDue = 0.0;
                 bool realTimed = false;
                 if (timedJob) {
-                    realDue = sc->presentDueNextNs;
-                    sc->presentDueNextNs += targetNs;
+                    realDue = nextDue();
                     realTimed = true;
                 } else if (!fifoMode && g_global->cfg.pacing && job->holdNs > 0.0) {
                     realDue = fxSteadyNs() + job->holdNs;
@@ -3945,7 +3998,10 @@ static void fxPresenterMain(FxSwapchain* sc) {
                             const double waitNs = std::min(remain - kSpinNs, 1'000'000.0);
                             const auto wakeTp = std::chrono::steady_clock::now() + std::chrono::nanoseconds((int64_t)waitNs);
                             std::unique_lock<std::mutex> jl(sc->jobLock);
-                            sc->jobCond.wait_until(jl, wakeTp, [&] { return sc->stop.load(); });
+                            const size_t jobsBeforeWait = sc->jobs.size();
+                            sc->jobCond.wait_until(jl, wakeTp, [&] {
+                                return sc->stop.load() || sc->jobs.size() > jobsBeforeWait;
+                            });
                         } else {
                             while (!sc->stop.load(std::memory_order_relaxed) && fxSteadyNs() < front.dueNs)
                                 std::this_thread::yield();
@@ -4049,6 +4105,9 @@ static void fxStopThreads(FxSwapchain* sc) {
     }
     sc->presentDueInit = false;
     sc->presentDueNextNs = 0.0;
+    sc->presentSoftSkip = 0;
+    sc->softAlignCount = 0;
+    sc->arrivalHoldNextNs = 0.0;
     fxSetPendingDepth(sc, 0);
     sc->slotPressure.store(false, std::memory_order_relaxed);
     sc->syncDueInit = false;
@@ -4948,9 +5007,13 @@ static VkResult myQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
     uint32_t outMask = 0;
     bool usePhases = false;
     float phaseTimes[FX_MAX_OUTPUTS]{};
+    double plannedHoldNs = 0.0;
+    int plannedN = 0;
     fxUpdateSourceInterval(sc, nowT);
     {
         FxFramePlan fp = fxPlanFrame(sc, nowT);
+        plannedHoldNs = fp.holdNs;
+        plannedN = fp.genCount;
         fxApplyGpuGovernor(sc, fp);
         genCount = fp.genCount; rate = fp.rate; outMask = fp.outMask; usePhases = fp.usePhases;
         std::memcpy(phaseTimes, fp.times, sizeof(phaseTimes));
@@ -5134,6 +5197,8 @@ static VkResult myQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
     job.timestampNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(nowT.time_since_epoch()).count();
     job.resetBefore = resetBefore;
     job.skipFrayxel = cooldown;
+    job.plannedHoldNs = plannedHoldNs;
+    job.plannedN = plannedN;
     job.intervalSnapNs = sc->intervalNs;
     job.acqBudgetNs = std::clamp<double>((sc->intervalNs > 0.0 ? sc->intervalNs : 6'000'000.0), 2'000'000.0, 33'000'000.0);
     job.deadline = false;
@@ -5157,14 +5222,26 @@ static VkResult myQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
     }
     job.holdNs = 0.0;
     if (g_global->cfg.pacing) {
-        if (usePhases) {
-            // 相位调度：pacing 等待用目标周期的一半（而非旧的应用帧间隔一半）
+        if (plannedHoldNs > 0.0 && genCount > 0) {
+            // afmf-linux 式均匀 hold = 总铺开时长/(genCount+1)。governor 可能把旧 n 降为 genCount，
+            // 总时长 = plannedHoldNs*(plannedN+1) 保持不变，分摊到新的输出数上。
+            const double total = plannedHoldNs * (double)(plannedN + 1);
+            job.holdNs = std::clamp(total / (double)(genCount + 1), 500'000.0, 40'000'000.0);
+        } else if (usePhases) {
+            // 回退：相位调度 pacing 等待用目标周期的一半（旧行为）
             double tn = 0.0;
             { std::lock_guard<std::mutex> pl(sc->phaseMtx); tn = sc->phaseTargetNs; }
             job.holdNs = std::clamp(tn * 0.5, 500'000.0, 40'000'000.0);
         } else if (sc->intervalNs > 0.0) {
-            job.holdNs = std::clamp(sc->intervalNs * 0.5, 500'000.0, 40'000'000.0);
+            // 固定倍率/无 phase 计划：均匀铺开一组输出（与 afmf-linux hold=frame/(n+1) 一致）
+            job.holdNs = std::clamp(sc->intervalNs / (double)(genCount + 1), 500'000.0, 40'000'000.0);
         }
+    }
+    if (g_global->cfg.arrivalHold && g_global->cfg.pacing && genCount > 0) {
+        // arrival-hold 模式：timedJob 为真，但 deadlineNs 设为每输出 hold；presenter 按 job.holdNs 在到达后均匀排程。
+        job.deadline = true;
+        const double h = job.holdNs > 0.0 ? job.holdNs : (1e9 / (double)std::max(1, g_global->cfg.fpsTarget));
+        job.deadlineNs = std::clamp(h, 500'000.0, 40'000'000.0);
     }
 
     FXDIAG("hook pre-drain inFlight=%d slotBusy=%d gen=%d", sc->inFlight, (int)(curSlot < FXRT_SLOT_COUNT ? sc->slotBusy[curSlot] : false), genCount);
@@ -5227,8 +5304,21 @@ static VkResult myQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
                     }
                 }
                 if (noRoom() && !sc->stop.load(std::memory_order_acquire)) {
-                    FXTRACE("hook drain fallback wait inFlight=%d cost=%d jobCost=%d", sc->inFlight, sc->inFlightCost, jobCost);
-                    while (noRoom() && !sc->stop.load(std::memory_order_acquire)) sc->drainCond.wait(jl);
+                    // 预算仍不足：直接降为 0 生成并继续，不让应用线程无限等待
+                    // （参考 afmf-linux：没有空闲图像就不生成，应用不阻塞）。
+                    const int maxGen = imgBudget - sc->inFlightCost - 1;
+                    const int newGen = std::max(0, std::min(maxGen, genCount));
+                    FXTRACE("hook image budget fallback: reduce generation %d -> %d (inFlight=%d cost=%d jobCost=%d budget=%d)",
+                            genCount, newGen, sc->inFlight, sc->inFlightCost, jobCost, imgBudget);
+                    if (job.usePhases && newGen > 0) {
+                        for (int i = 0; i < newGen; ++i) job.phaseTimes[i] = job.phaseTimes[i + (genCount - newGen)];
+                    }
+                    genCount = newGen;
+                    job.genCount = newGen;
+                    job.rate = std::max(2, newGen + 1);
+                    job.outMask = (newGen > 0) ? ((1u << newGen) - 1u) : 0u;
+                    fxSetPresentQueryCount(info, (uint32_t)(newGen + 1));
+                    jobCost = newGen + 1;
                 }
             } else {
                 // slot 轮转/固定倍率等无法通过降级解决的等待：保持原有逻辑，直接等待直到可用。

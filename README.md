@@ -10,7 +10,7 @@ Frayxel-Layer 拦截应用的 `vkCreateSwapchainKHR` / `vkQueuePresentKHR` 等 W
 
 - **任意倍率 2×～6×**：配合 Frayxel v0.7.3+ 五输出槽（V2 ABI）一次处理多个输出帧。
 - **目标 FPS 相位调度**：`FRAYXEL_FPS` 使用 `fxRecordPhasesVulkan`（Frayxel v0.7.5+ `FXRT_CAP_PHASES`）在非整数倍率下生成任意时刻中间帧；也支持跨对内容时间网格、目标 FPS 成本预算与迟到反馈；无该能力时自动回退旧的整数倍率控制器。调度器带卡顿处理（间隔钳制到 `max(2.5×EMA, 50ms)`，≥250ms 暂停重置）和 98%/94% 源帧率直通滞回（接近目标时只更新历史、不插入偶发单帧，退出时不重新预热）。
-- **故障恢复与最低帧率保护**：异步与同步路径在 Frayxel record 失败时都会立即清空历史并在下一帧预热；短时间内累计 2 次失败进入 30 帧冷却（异步冷却跳过 SDK、仅转发原帧；同步冷却直接透传原帧），`FXRT_DEVICE_LOST` 或 `submitted` 失败则在该 swapchain 生命周期内停用生成并保持原帧（不再调用损坏的 SDK stream）；`FRAYXEL_MIN_FPS=N` 在源帧率低于 N 时暂停生成，源帧率恢复到 `0.9×N` 以上才恢复；同步路径 acquire 使用有界分片等待与降级，`retire` 返回 `FXRT_OK` 前不会复用 slot。
+- **故障恢复与最低帧率保护**：异步与同步路径在 Frayxel record 失败时都会立即清空历史并在下一帧预热；短时间内累计 2 次失败进入 30 帧冷却（异步冷却跳过 SDK、仅转发原帧；同步冷却直接透传原帧），`FXRT_DEVICE_LOST` 或 `submitted` 失败则在该 swapchain 生命周期内停用生成并保持原帧（不再调用损坏的 SDK stream）；`FRAYXEL_MIN_FPS=N` 在源帧率低于 N 时暂停生成，源间隔回落到 `0.9×floor` 以下（源帧率约 ≥ `N/0.9≈1.11×N`）才恢复；同步路径 acquire 使用有界分片等待与降级，`retire` 返回 `FXRT_OK` 前不会复用 slot。
 - **异步队列与线程**：额外 compute 队列、三槽流、worker 录制与 presenter 呈现；支持 `FRAYXEL_ASYNC=0` 同步兼容路径。
 - **动态 FIFO / FIFO_LATEST_READY / 自动 MAILBOX**：目标 FPS 且整除 `FRAYXEL_DISPLAY_HZ` 时按 deadline 网格呈现，并在 FIFO 与 FIFO_LATEST_READY 间动态切换；默认 `FRAYXEL_PRESENT_MODE=auto` 在层可正常启用、应用选择 FIFO/FIFO_RELAXED 且 surface 支持 MAILBOX 时自动改用 MAILBOX，避免补帧翻倍 present 在 FIFO 下挤掉真实帧（应用使用显式 present-mode 列表或层不可用时保持不动）；也可用 `keep`/`mailbox`/`latest` 固定策略（`mailbox`/`latest` 仅在可改写时生效）。非 FIFO / 固定倍率也有对应的 pacing 兜底。
 - **present 链安全透传与回退**：识别并转发 `VkPresentIdKHR` / `VkPresentId2KHR` / present fence / present mode / present timing / LSFGVK 查询等结构；遇到未知 `sType`（包括 `PRESENT_REGIONS_KHR` 及带嵌套扩展的 `PresentTimingsInfo`）会停止异步路径并以同步内联 present 保留应用原始链，避免丢失扩展数据或使用调用期悬空指针；同步与异步路径共用公平 WSI 锁。
@@ -19,7 +19,7 @@ Frayxel-Layer 拦截应用的 `vkCreateSwapchainKHR` / `vkQueuePresentKHR` 等 W
 - **保守默认的直出/直入**：`FRAYXEL_DIRECT_INGEST=1` 默认把交换链图像直接作为 Frayxel 输入（省掉 current 拷贝）；`FRAYXEL_DIRECT_OUTPUT=0` 默认关闭直写交换链，生成帧先写内部图像再 blit，避免驱动因交换链带 STORAGE usage 而降低游戏自身渲染性能；需要最低延迟时可显式设 `FRAYXEL_DIRECT_OUTPUT=1`（`auto` 当前与 `1` 等价，按格式/usage 判断是否可用）。
 - **显存按需分配**：直连输入时不分配 `current[3]`，直出时不分配内部输出图像，内部输出只按 `multiplier-1` 分配。
 - **HDR**：支持 `scRGB` 与 `HDR10 (PQ)` 交换链（需 Frayxel 对应能力位），`FRAYXEL_HDR=auto` 除格式外还要求 HDR 色域（`EXTENDED_SRGB_LINEAR_EXT` / `HDR10_ST2084_EXT`），否则按 SDR 处理。
-- **低延迟调度**：图像预算等待上限（`FRAYXEL_WAIT_BUDGET_MS`，异步路径）、零生成快路径（`FRAYXEL_FAST_PATH`，仅目标 FPS 模式且源帧率明显快于目标时生效）、slot/队列压力提前呈现、GPU 成本预算（`FRAYXEL_COST_BUDGET`）；统计文件提供 `gpu_delay_ms`（异步 presenter 观察到的提交到 fence signaled 延迟 EMA，包含轮询调度误差）和 `gpu_gov_stage`，并可用实验性 `FRAYXEL_GPU_GOVERNOR=1`（仅异步路径）按延迟闭环降载。
+- **低延迟调度**：图像预算等待上限（`FRAYXEL_WAIT_BUDGET_MS`，异步路径）、零生成快路径（`FRAYXEL_FAST_PATH`，仅目标 FPS 模式且源帧率明显快于目标时生效）、slot/队列压力提前呈现、图像预算不足时按预算降级/强制 gen=0 继续（不再无限阻塞应用线程，参考 afmf-linux）、卡顿帧生成数上限按 EMA 基准（`min(schedNs, EMA)`）、deadline 网格落后超过 2T 时软对齐、GPU 成本预算（`FRAYXEL_COST_BUDGET`）；统计文件提供 `gpu_delay_ms`（异步 presenter 观察到的提交到 fence signaled 延迟 EMA，包含轮询调度误差）和 `gpu_gov_stage`，并可用实验性 `FRAYXEL_GPU_GOVERNOR=1`（仅异步路径）按延迟闭环降载。
 - **真正的运行时开关**：即使通过 `VK_INSTANCE_LAYERS` 强制加载，`FRAYXEL_LAYER_ENABLE=0` / `FRAYXEL_DISABLE=1` 也会完全透传；默认 `FRAYXEL_LAYER_ENABLE=1` 时加载即启用。
 - **MangoHud / lsfg-vk 协作协议**：实现 lsfg-vk 的 `LSFGVKCreateQuery` / `LSFGVKPresentQuery` / `LSFGVKPresentInfo` 结构交互，兼容 MangoHud classic，并提供统计脚本显示原始应用 FPS 与总呈现 FPS。
 - **可移植默认路径**：层自动在自身所在目录寻找 `libfx_vk_shim.so`，并按同目录/上级目录顺序寻找 `libfrayxel_vk.so`，也可用 `FRAYXEL_LIB` / `FRAYXEL_SHIM` 显式覆盖。
@@ -168,15 +168,16 @@ gamemoderun prime-run mangohud "$@" -dx12
 | `FRAYXEL_FPS_MAX_MULT` | `0`（= `multiplier-1`） | 自适应时每对应用帧最多生成帧数（`1`～`5`，受 `multiplier-1` 约束） |
 | `FRAYXEL_FPS_PHASES` | `1` | `0` 禁用任意时刻相位调度，强制旧的整数倍率控制器 |
 | `FRAYXEL_FPS_DEBUG` | `0` | `1` 打印目标 FPS 计划/窗口调试日志（`fpsplan` / `fpswin`） |
-| `FRAYXEL_MIN_FPS` | `0`（关闭） | 源帧率低于该值时暂停生成，恢复到 `0.9×N` 以上才恢复（滞回）；`0`～`1000`，推荐 `30` |
+| `FRAYXEL_MIN_FPS` | `0`（关闭） | 源帧率低于该值时暂停生成，恢复阈值与 afmf-linux 一致：源间隔 `≤0.9×floor`（源帧率约 `≥N/0.9`）才恢复（滞回）；`0`～`1000`，推荐 `30` |
 | `FRAYXEL_TIMING` | `1` | `0` 关闭 Frayxel GPU timing 查询（省计时开销）；同时停用基于实测 `flowMs/fusionMs` 的 `FRAYXEL_COST_BUDGET` 自适应 |
-| `FRAYXEL_GPU_GOVERNOR` | `0` | 实验性：**仅异步 presenter** 按观测到的 GPU fence 延迟闭环降载；延迟 EMA `>1.5×帧周期` 连续 30 样本升一档，`<0.75×帧周期` 连续 15 样本降一档；stage1 每 2 对生成、stage2 每 3 对生成（默认关闭，建议实测后开启；同步路径不更新该指标/档位） |
+| `FRAYXEL_GPU_GOVERNOR` | `0` | 实验性：**仅异步 presenter** 按观测到的 GPU fence 延迟闭环降载；比例基准是**实际应用帧间隔 EMA**（非目标帧周期），延迟 EMA `>1.5×帧周期` 连续 30 样本升一档，`<0.75×帧周期` 连续 15 样本降一档；stage1 每对生成数约减半、stage2 约减到 1/3（按累计余量比例分配，不整对跳过；默认关闭，建议实测后开启；同步路径不更新该指标/档位） |
 | `FRAYXEL_DISPLAY_HZ` | 未设 | 显示器刷新率 `1`～`1000`；目标 FPS 整除时启用 presenter deadline 网格与动态 FIFO 切换；`auto` 为实验性自动估计 |
 | `FRAYXEL_COST_BUDGET` | `0.85` | GPU 成本预算占应用帧间隔比例（`0`～`1`），`0` 关闭；依赖 `FRAYXEL_TIMING=1` 的实测 timing |
 | `FRAYXEL_STATS_FILE` | `/tmp/frayxel_stats.txt` | 统计文件路径，约每秒原子更新；层失活/swapchain 销毁时写入 `active=0` |
 | `FRAYXEL_STATS_MAX_AGE` | `5` | MangoHud exec 脚本读取统计文件的过期阈值（秒）；文件不存在、`active=0` 或超过该秒数未更新时显示 `?` |
 | `FRAYXEL_ASYNC` | `1` | `0` 关闭异步 presenter 线程，走同步路径 |
-| `FRAYXEL_PACING` | `1` | `0` 关闭 pacing 等待 |
+| `FRAYXEL_PACING` | `1` | `0` 关闭 pacing 等待；开启时每对输出的均匀间隔 `hold = 钳制后的帧间隔/(genCount+1)`（参考 afmf-linux 的 `frame_ema/(companions+1)`，最小 0.5ms、最大 40ms） |
+| `FRAYXEL_ARRIVAL_HOLD` | `0` | 实验性：`1` 时异步 presenter 按到达时刻 + 每输出 hold 均匀铺开本对 gen+real（不跨作业累计目标周期 T 网格，新作业到达可提前唤醒等待）；默认仍用兼容的 deadline 网格；同步路径不受影响 |
 | `FRAYXEL_PRESENT_MODE` | `auto` | `auto`：层可用、应用选 FIFO/FIFO_RELAXED 且 surface 支持 MAILBOX 时改写为 MAILBOX，并在支持 `FIFO_LATEST_READY` 等前置条件满足时按目标 FPS/刷新率动态切换；`keep` 保持应用模式；`mailbox` 尝试改写为 MAILBOX；`latest`/`latest_ready` 尝试强制 `FIFO_LATEST_READY`。以上改写只在应用未使用显式 present-mode 列表且层可用时生效，否则保持应用原模式 |
 | `FRAYXEL_FIFO_LATEST_READY` | 自动 | 兼容旧变量：未显式设 `FRAYXEL_PRESENT_MODE` 时，`1` 等价 `latest`、`0` 等价 `keep`；显式同时设 `PRESENT_MODE=auto` 时，`=1` 强制全程 latest，`=0` 禁用动态切换（当前实现允许 auto 的 MAILBOX 改写） |
 | `FRAYXEL_DIRECT_INGEST` | `1` | `1`/`0`/`auto`；交换链图像可直接作输入时跳过 `current` 拷贝（`auto` 当前按启用处理，`0` 强制内部 current） |
@@ -184,7 +185,7 @@ gamemoderun prime-run mangohud "$@" -dx12
 | `FRAYXEL_EXTRA_IMAGES` | `2` | 在 `multiplier-1` 之外额外申请图像数 `0`～`8`；总图像数上限 8；目标 FPS 下提高可减少图像不足导致的生成削减 |
 | `FRAYXEL_GAMESCOPE` | `0` | `1` 启用 Gamescope 兼容：额外图像默认 5（未被 `FRAYXEL_EXTRA_IMAGES` 覆盖时），层加载在 `gamescope` 进程本身时被动透传，让内部游戏进程使用本层 |
 | `FRAYXEL_SYNC_DEADLINE` | `0` | `1` 实验性：同步路径 FIFO 也启用 deadline（默认仅非 FIFO 同步路径启用） |
-| `FRAYXEL_WAIT_BUDGET_MS` | `0.5` | **异步**目标 FPS 模式下 hook 等待图像预算的上限（ms，0～50）；超时降低本帧生成数。同步路径使用基于源帧间隔的有界 acquire 预算（2..33ms）并降级 |
+| `FRAYXEL_WAIT_BUDGET_MS` | `0.5` | **异步**目标 FPS 模式下 hook 等待图像预算的上限（ms，0～50）；超时把本帧生成数降到预算允许值（最小 0，不再无限等待 presenter）。同步路径使用基于源帧间隔的有界 acquire 预算（2..33ms）并降级 |
 | `FRAYXEL_FAST_PATH` | `8` | 目标 FPS 模式且源帧率明显快于目标（源间隔 < 0.95×目标周期）、连续 N 帧无需生成时直接呈现原图走零生成快路径；`0` 关闭；固定倍率/过载导致 genCount=0 不触发 |
 | `FRAYXEL_SYNC2` | `1` | `0` 关闭 synchronization2 屏障（默认在 Vulkan 1.3 特性可用时开启） |
 | `FRAYXEL_BUDGET_MB` | `0`（自动 `heap budget / 6`） | Frayxel 显存预算 MB；`>0` 使用 `VK_EXT_memory_budget` 限制 |
