@@ -3906,7 +3906,7 @@ static void fxPresenterMain(FxSwapchain* sc) {
                         aheadLimit = std::clamp(byN, 0.0, targetNs * 0.5);
                     }
                     const double maxAhead = (double)job->timestampNs + aheadLimit;
-                    if (sc->presentDueNextNs > maxAhead) {
+                    if (!g_global->cfg.arrivalHold && sc->presentDueNextNs > maxAhead) {
                         const double shift = sc->presentDueNextNs - maxAhead;
                         sc->presentDueNextNs = maxAhead;
                         static std::atomic<uint64_t> alog{0};
@@ -3999,9 +3999,17 @@ static void fxPresenterMain(FxSwapchain* sc) {
                             const auto wakeTp = std::chrono::steady_clock::now() + std::chrono::nanoseconds((int64_t)waitNs);
                             std::unique_lock<std::mutex> jl(sc->jobLock);
                             const size_t jobsBeforeWait = sc->jobs.size();
-                            sc->jobCond.wait_until(jl, wakeTp, [&] {
+                            const bool woken = sc->jobCond.wait_until(jl, wakeTp, [&] {
                                 return sc->stop.load() || sc->jobs.size() > jobsBeforeWait;
                             });
+                            if (woken && !sc->stop.load() && sc->jobs.size() > jobsBeforeWait &&
+                                g_global->cfg.arrivalHold) {
+                                // 下一对真实帧已到达：结束当前 hold，立即呈现所有已排定输出（参考 afmf job_count>=2 提前结束 hold）
+                                const double cutNow = fxSteadyNs();
+                                for (auto& it : pending) {
+                                    if (it.timed && it.dueNs > cutNow) it.dueNs = cutNow;
+                                }
+                            }
                         } else {
                             while (!sc->stop.load(std::memory_order_relaxed) && fxSteadyNs() < front.dueNs)
                                 std::this_thread::yield();
@@ -4017,7 +4025,11 @@ static void fxPresenterMain(FxSwapchain* sc) {
             g_global->cfg.fpsTarget > 0) {
             const double tTargetNs = pending.front().job->deadlineNs;
             const double lateNs = fxSteadyNs() - pending.front().dueNs;
-            if (lateNs > tTargetNs * 1.1) {
+            // arrival-hold 的 deadlineNs 是每输出 hold（不是目标周期 T）：按整对时长 = hold*(n+1) 作为滞后阈值，
+            // 避免把正常均匀铺开的帧误报 overdue 并触发过度削减生成。
+            const double overdueLimit = g_global->cfg.arrivalHold
+                ? tTargetNs * (double)(pending.front().job->genCount + 1) * 1.1 : tTargetNs * 1.1;
+            if (lateNs > overdueLimit) {
                 const uint64_t overdueTotal = sc->presentOverdue.fetch_add(1, std::memory_order_relaxed) + 1;
                 static std::atomic<uint64_t> olog{0};
                 uint64_t on = ++olog;
@@ -5239,9 +5251,17 @@ static VkResult myQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
     }
     if (g_global->cfg.arrivalHold && g_global->cfg.pacing && genCount > 0) {
         // arrival-hold 模式：timedJob 为真，但 deadlineNs 设为每输出 hold；presenter 按 job.holdNs 在到达后均匀排程。
-        job.deadline = true;
-        const double h = job.holdNs > 0.0 ? job.holdNs : (1e9 / (double)std::max(1, g_global->cfg.fpsTarget));
-        job.deadlineNs = std::clamp(h, 500'000.0, 40'000'000.0);
+        double h = job.holdNs;
+        if (h <= 0.0) {
+            if (sc->intervalNs > 0.0) h = sc->intervalNs / (double)(genCount + 1);
+            else if (g_global->cfg.fpsTarget > 0) h = (1e9 / (double)g_global->cfg.fpsTarget) / (double)(genCount + 1);
+        }
+        if (h > 0.0) {
+            h = std::clamp(h, 500'000.0, 40'000'000.0);
+            job.deadline = true;
+            job.deadlineNs = h;
+            if (job.holdNs <= 0.0) job.holdNs = h;
+        }
     }
 
     FXDIAG("hook pre-drain inFlight=%d slotBusy=%d gen=%d", sc->inFlight, (int)(curSlot < FXRT_SLOT_COUNT ? sc->slotBusy[curSlot] : false), genCount);
