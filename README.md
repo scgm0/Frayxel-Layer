@@ -177,7 +177,7 @@ gamemoderun prime-run mangohud "$@" -dx12
 | `FRAYXEL_STATS_MAX_AGE` | `5` | MangoHud exec 脚本读取统计文件的过期阈值（秒）；文件不存在、`active=0` 或超过该秒数未更新时显示 `?` |
 | `FRAYXEL_ASYNC` | `1` | `0` 关闭异步 presenter 线程，走同步路径 |
 | `FRAYXEL_PACING` | `1` | `0` 关闭 pacing 等待；开启时每对输出的均匀间隔 `hold = 钳制后的帧间隔/(genCount+1)`（参考 afmf-linux 的 `frame_ema/(companions+1)`，最小 0.5ms、最大 40ms） |
-| `FRAYXEL_ARRIVAL_HOLD` | `0` | 实验性：`1` 时异步 presenter 按到达时刻 + 每输出 hold 均匀铺开本对 gen+real（不跨作业累计目标周期 T 网格，新作业到达可提前唤醒等待）；默认仍用兼容的 deadline 网格；同步路径不受影响 |
+| `FRAYXEL_ARRIVAL_HOLD` | `0` | 实验性：`1` 时异步 presenter 按到达时刻 + 每输出 hold 均匀铺开本对 gen+real（不跨作业累计目标周期 T 网格）；下一真实帧作业到达时提前结束 hold；overdue 阈值按整对铺开时长 `hold*(genCount+1)` 判断；默认仍用兼容的 deadline 网格；同步路径不受影响 |
 | `FRAYXEL_PRESENT_MODE` | `auto` | `auto`：层可用、应用选 FIFO/FIFO_RELAXED 且 surface 支持 MAILBOX 时改写为 MAILBOX，并在支持 `FIFO_LATEST_READY` 等前置条件满足时按目标 FPS/刷新率动态切换；`keep` 保持应用模式；`mailbox` 尝试改写为 MAILBOX；`latest`/`latest_ready` 尝试强制 `FIFO_LATEST_READY`。以上改写只在应用未使用显式 present-mode 列表且层可用时生效，否则保持应用原模式 |
 | `FRAYXEL_FIFO_LATEST_READY` | 自动 | 兼容旧变量：未显式设 `FRAYXEL_PRESENT_MODE` 时，`1` 等价 `latest`、`0` 等价 `keep`；显式同时设 `PRESENT_MODE=auto` 时，`=1` 强制全程 latest，`=0` 禁用动态切换（当前实现允许 auto 的 MAILBOX 改写） |
 | `FRAYXEL_DIRECT_INGEST` | `1` | `1`/`0`/`auto`；交换链图像可直接作输入时跳过 `current` 拷贝（`auto` 当前按启用处理，`0` 强制内部 current） |
