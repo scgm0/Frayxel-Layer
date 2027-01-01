@@ -5,7 +5,7 @@ on:
   pull_request:
 
 env:
-  FRAYXEL_REF: 5845ea0
+  FRAYXEL_REF: 668cb01
   FRAYXEL_REPO: https://github.com/shiquc/Frayxel-Frame-Generation.git
 
 jobs:

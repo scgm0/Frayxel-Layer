@@ -70,7 +70,7 @@ make FRAYXEL_DIR=/path/to/Frayxel-Frame-Generation
 构建产物在 `build/`：`libfrayxel_layer.so` 与 `libfx_vk_shim.so`。
 
 > **Frayxel 版本说明**
-> - 当前针对上游 Frayxel **v0.9.1 / `5845ea0`** 编译并验证；CI 固定克隆该提交。上游 Vulkan 实时接口包含 `FXRT_CAP_PHASES`、`FXRT_CAP_BGRA_OUTPUT`、`FXRT_CAP_CACHED_FLOW` 等能力，本层在运行时按能力位启用；最低支持头文件版本以该提交为准。
+> - 当前针对上游 Frayxel **v0.9.2 / `668cb01`** 编译并验证（分档光流 / 栏杆校正 / HDR 边缘保护默认启用，标准、平衡、性能三档、SDR/HDR 与自定义相位均已通过 `fx_realtime` 回归）；CI 固定克隆该提交。上游 Vulkan 实时接口包含 `FXRT_CAP_PHASES`、`FXRT_CAP_BGRA_OUTPUT`、`FXRT_CAP_CACHED_FLOW` 等能力，本层在运行时按能力位启用；最低支持头文件版本以该提交为准。
 > - 本层的 `libfx_vk_shim.so` 已转发 `vkGetPhysicalDeviceFormatProperties2` 与 `vkEnumerateDeviceExtensionProperties`，兼容上游 v0.8.4+ 通过 layer 查询能力的调用；更早的头文件/ABI V2 库未做完整兼容保证（部分新符号无编译/运行兜底，可能无法编译或缺少特性）。
 > - 本层不使用 cached-flow split（评估数据见下方设计记录）。
 
